@@ -16,60 +16,61 @@ names, the vault, the firewall export) lives in a private repository; see
 
 ```mermaid
 flowchart TB
-    internet(("Internet"))
-    cloudflare["Cloudflare DNS"]
-    letsencrypt["Let's Encrypt"]
-
-    subgraph unifi["UniFi gateway: zone-based firewall"]
-        direction TB
-        clients["Client zones<br/>trusted devices, IoT, guests"]
-        vpn["VPN zone<br/>remote clients"]
-
-        subgraph servers["Servers network"]
-            direction TB
-            subgraph proxmox["Proxmox cluster"]
-                direction LR
-                pve01["pve01"]
-                pve02["pve02"]
-            end
-            subgraph containers["Debian 13 LXC containers"]
-                direction LR
-                dns02["dns02<br/>Technitium, cluster primary"]
-                dns01["dns01<br/>Technitium"]
-                acme01["acme01<br/>acme.sh"]
-            end
-        end
-
-        nas01[("nas01<br/>Synology NAS")]
-    end
-
-    subgraph admin["Admin Mac"]
-        ansible["Ansible"]
-    end
-
     subgraph github["GitHub"]
+        direction LR
         public["homelab<br/>public: code"]
         private["homelab-private<br/>private: data, vault"]
         ci["CI on GitHub-hosted runners<br/>lint, syntax check, tests<br/>against examples/"]
     end
 
-    internet --- unifi
-    clients -->|"firewall policies"| servers
-    vpn -->|"firewall policies"| servers
-    clients -.->|"DNS"| dns01 & dns02
-    proxmox -->|"runs"| containers
-    dns02 <-->|"cluster sync"| dns01
-    acme01 -->|"DNS-01 challenge"| cloudflare
-    letsencrypt -->|"wildcard certificate"| acme01
-    acme01 -->|"delivers certificate"| dns01 & dns02 & nas01
-    nas01 -->|"container templates"| proxmox
+    internet(("Internet"))
+    certs["Let's Encrypt<br/>DNS-01 via Cloudflare"]
+
+    admin["Admin Mac<br/>Ansible"]
+    udm{{"UniFi gateway<br/>zone-based firewall"}}
+
+    subgraph clientzones["Client and VPN zones"]
+        direction LR
+        clients["Trusted devices, IoT, guests"]
+        vpn["Remote VPN clients"]
+    end
+
+    subgraph servers["Servers zone"]
+        direction TB
+        subgraph proxmox["Proxmox cluster"]
+            direction LR
+            pve01["pve01"]
+            pve02["pve02"]
+        end
+        subgraph containers["Debian 13 LXC containers"]
+            direction LR
+            acme01["acme01<br/>acme.sh"]
+            dns02["dns02<br/>Technitium, cluster primary"]
+            dns01["dns01<br/>Technitium"]
+        end
+    end
+
+    subgraph storage["Storage zone"]
+        nas01[("nas01<br/>Synology NAS")]
+    end
 
     public -->|"pull requests"| ci
-    public & private -->|"git pull"| ansible
-    ansible -->|"Proxmox API, SSH"| proxmox
-    ansible -->|"SSH"| containers
-    ansible -->|"Technitium API"| dns02
-    ansible -->|"UniFi API"| unifi
+    public & private -->|"git pull"| admin
+
+    internet ~~~ certs
+    internet <-->|"WAN"| udm
+    udm <-->|"policies between zones"| clientzones
+    udm <--> servers
+
+    admin -->|"UniFi API"| udm
+    admin -->|"Proxmox API"| proxmox
+    admin -->|"SSH, Technitium API"| containers
+
+    proxmox -->|"runs"| containers
+    nas01 -->|"container templates"| proxmox
+    dns02 <-->|"cluster sync"| dns01
+    acme01 -->|"certificate"| dns02 & dns01 & nas01
+    certs -.->|"wildcard certificate"| acme01
 ```
 
 The diagram is simplified: the real zones, networks and addresses are in the private
