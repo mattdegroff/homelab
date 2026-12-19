@@ -1,0 +1,154 @@
+# Build a hardened Debian 13 container from its entry in inventory.ini.
+#   ansible-playbook ct-create.yml -l dns02
+# Safe to run again: an existing container is left as it is.
+
+- name: Create the container through the Proxmox API
+  hosts: containers
+  gather_facts: false
+  vars:
+    pve_auth: &pve_auth
+      api_host: "{{ proxmox_api_host }}"
+      api_user: ansible@pve
+      api_token_id: "{{ vault_proxmox_token_id }}"
+      api_token_secret: "{{ vault_proxmox_token_secret }}"
+      validate_certs: false
+  tasks:
+    # Only create what doesn't exist. An existing container is never reshaped by
+    # this playbook (disk, features...), so a restored or hand-tuned one is safe.
+    - name: Does the container exist?
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:8006/api2/json/nodes/{{ ct_node }}/lxc/{{ ct_vmid }}/status/current"
+        headers:
+          Authorization: "PVEAPIToken=ansible@pve!{{ vault_proxmox_token_id }}={{ vault_proxmox_token_secret }}"
+        validate_certs: false
+        status_code: [200, 500]
+      delegate_to: localhost
+      register: ct_exists
+      no_log: true
+
+    - name: Create container
+      when: ct_exists.status != 200
+      community.proxmox.proxmox:
+        <<: *pve_auth
+        node: "{{ ct_node }}"
+        vmid: "{{ ct_vmid }}"
+        hostname: "{{ inventory_hostname }}"
+        ostemplate: "{{ ct_template }}"
+        disk_volume:
+          storage: "{{ ct_storage }}"
+          size: "{{ ct_disk_gb }}"
+        cores: "{{ ct_cores }}"
+        memory: "{{ ct_memory }}"
+        swap: "{{ ct_swap }}"
+        unprivileged: true
+        features:
+          - nesting=1
+        netif:
+          net0: "name=eth0,bridge={{ ct_bridge }},tag={{ ct_vlan }},ip={{ ansible_host }}/{{ ct_prefix }},gw={{ ct_gateway }},firewall=1"
+        nameserver: "{{ ct_nameservers }}"
+        searchdomain: "{{ ct_domain }}"
+        pubkey: "{{ lookup('file', 'files/keys/mac.pub') }}"
+        onboot: true
+        state: present
+      delegate_to: localhost
+      register: ct
+      no_log: true
+
+    # Proxmox can still be finishing the create; retry for up to a minute.
+    - name: Start container
+      community.proxmox.proxmox:
+        <<: *pve_auth
+        node: "{{ ct_node }}"
+        vmid: "{{ ct_vmid }}"
+        state: started
+      delegate_to: localhost
+      register: ct_start
+      retries: 12
+      delay: 5
+      until: ct_start is succeeded
+      no_log: true
+
+    - name: Current Proxmox settings
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:8006/api2/json/nodes/{{ ct_node }}/lxc/{{ ct_vmid }}/config"
+        headers:
+          Authorization: "PVEAPIToken=ansible@pve!{{ vault_proxmox_token_id }}={{ vault_proxmox_token_secret }}"
+        validate_certs: false
+      delegate_to: localhost
+      register: ct_conf
+      no_log: true
+
+    # Protection stops the container or its disk being deleted until it's turned off.
+    # Set ct_protection: true in host_vars for containers that matter.
+    - name: Protection against accidental deletion
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:8006/api2/json/nodes/{{ ct_node }}/lxc/{{ ct_vmid }}/config"
+        method: PUT
+        headers:
+          Authorization: "PVEAPIToken=ansible@pve!{{ vault_proxmox_token_id }}={{ vault_proxmox_token_secret }}"
+        body_format: form-urlencoded
+        body:
+          protection: "{{ 1 if ct_protection | default(false) | bool else 0 }}"
+        validate_certs: false
+      delegate_to: localhost
+      when: (ct_conf.json.data.protection | default(0) | int) != (1 if ct_protection | default(false) | bool else 0)
+      changed_when: true
+      no_log: true
+
+- name: First login as root, to add the admin user
+  hosts: containers
+  gather_facts: false
+  vars:
+    ansible_user: root
+  tasks:
+    # Runs for a container that was just created. If a build stopped partway,
+    # rerun with -e bootstrap=true to redo this part.
+    - name: Only for a container that was just created
+      when: ct is changed or (bootstrap | default(false) | bool)
+      block:
+        - name: Wait for SSH
+          ansible.builtin.wait_for_connection:
+            timeout: 120
+
+        - name: Install Python for Ansible
+          ansible.builtin.raw: test -e /usr/bin/python3 || (apt-get update && apt-get install -y python3)
+          changed_when: false
+
+        - name: Install sudo
+          ansible.builtin.apt:
+            name: sudo
+            update_cache: true
+
+        - name: Admin user
+          ansible.builtin.user:
+            name: matt
+            shell: /bin/bash
+            groups: sudo
+            append: true
+
+        - name: SSH folder
+          ansible.builtin.file:
+            path: /home/matt/.ssh
+            state: directory
+            owner: matt
+            group: matt
+            mode: "0700"
+
+        - name: Mac key, only from Home and the VPN
+          ansible.builtin.copy:
+            dest: /home/matt/.ssh/authorized_keys
+            content: |
+              from="{{ admin_from }}" {{ lookup('file', 'files/keys/mac.pub') }}
+            owner: matt
+            group: matt
+            mode: "0600"
+
+        - name: Passwordless sudo for matt
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/matt
+            content: "matt ALL=(ALL) NOPASSWD: ALL\n"
+            mode: "0440"
+            validate: visudo -cf %s
+
+- name: Harden
+  import_playbook: ct-harden.yml

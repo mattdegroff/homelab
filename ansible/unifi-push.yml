@@ -1,0 +1,63 @@
+---
+# Push the firewall files under unifi/ (the private repo) to UniFi:
+#   unifi/traffic-matching-lists.yml   address and port lists
+#   unifi/firewall/zones.yml           your zones, and the networks in built-in zones
+#                                      that UniFi lets you change
+#   unifi/firewall/policies.yml        your policies, in rule order per zone pair
+# Same format unifi-export.yml writes, so the usual round is: export, edit, push.
+#
+#   ansible-playbook unifi-push.yml --check                show what would change
+#   ansible-playbook unifi-push.yml                        make the changes
+#   ansible-playbook unifi-push.yml -e unifi_prune=true    also delete what the files
+#                                                          don't have
+#
+# --diff adds nothing here: every change is always listed field by field.
+#
+# Matching is by name: lists and zones by name, policies by source zone,
+# destination zone and name. Renaming one in a file therefore creates a new one,
+# and the old one is reported until it's deleted (unifi_prune) or put back.
+# UniFi's built-in and derived policies, and the built-in zones it won't let anyone
+# change (External, Gateway), are never touched.
+#
+# Stages run in order, reading UniFi again after any stage that changed it, so
+# later ones see the IDs earlier ones created: lists, zones, policies, deleting
+# policies, rule order, deleting zones, deleting lists. A final read checks that
+# UniFi now matches the files. Planning is in filter_plugins/unifi.py.
+
+- name: Push firewall settings to UniFi
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars/unifi.yml
+  vars:
+    unifi_headers:
+      X-API-KEY: "{{ vault_unifi_api_key_write }}"
+      Accept: application/json
+    # Delete lists, zones and policies the files don't have (only ones you made).
+    unifi_prune: false
+    unifi_desired:
+      lists: "{{ lookup('ansible.builtin.file', unifi_out ~ '/traffic-matching-lists.yml') | from_yaml }}"
+      zones: "{{ lookup('ansible.builtin.file', unifi_out ~ '/firewall/zones.yml') | from_yaml }}"
+      policies: "{{ lookup('ansible.builtin.file', unifi_out ~ '/firewall/policies.yml') | from_yaml }}"
+
+  tasks:
+    - name: Each stage
+      ansible.builtin.include_tasks: tasks/unifi-push-stage.yml
+      loop: [lists, zones, policies, prune-policies, order, prune-zones, prune-lists]
+      loop_control:
+        loop_var: unifi_stage
+
+    # Catches anything UniFi accepted but stored differently from what was sent.
+    - name: Check that UniFi now matches the files
+      when: not ansible_check_mode
+      block:
+        - name: Read UniFi once more
+          ansible.builtin.include_tasks: tasks/unifi-read.yml
+
+        - name: Nothing left to change
+          ansible.builtin.assert:
+            that: unifi_left.ops | length == 0
+            fail_msg: "UniFi still differs from the files: {{ unifi_left.ops | map(attribute='label') | join('; ') }}"
+            quiet: true
+          vars:
+            unifi_left: "{{ unifi_desired | unifi_plan(unifi_state, 'all', unifi_prune | bool) }}"

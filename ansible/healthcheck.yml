@@ -1,0 +1,47 @@
+- name: Proxmox health and hardening check
+  hosts: proxmox
+  become: true
+  tasks:
+    - name: Read cluster status
+      ansible.builtin.command: pvecm status
+      register: quorum
+      changed_when: false
+
+    - name: Read effective SSH settings
+      ansible.builtin.command: sshd -T
+      register: sshd
+      changed_when: false
+
+    - name: Read web interface allow-list
+      ansible.builtin.slurp:
+        src: /etc/default/pveproxy
+      register: pveproxy
+
+    - name: Read backup temp folder setting
+      ansible.builtin.command: grep -E '^tmpdir:' /etc/vzdump.conf
+      register: vzdump
+      changed_when: false
+      failed_when: false
+
+    - name: List waiting updates
+      ansible.builtin.command: apt list --upgradable
+      register: upgradable
+      changed_when: false
+
+    - name: Check this weekend's hardening is still in place
+      ansible.builtin.assert:
+        that:
+          - 'quorum.stdout is search("Quorate:\s+Yes")'
+          - "'permitrootlogin without-password' in sshd.stdout"
+          - "'passwordauthentication no' in sshd.stdout"
+          - "'DENY_ALL=1' in (pveproxy.content | b64decode)"
+          - "vzdump.rc == 0"
+        fail_msg: "Something drifted. Check the failed condition above."
+        success_msg: "Quorum, SSH, web allow-list and backup settings all OK"
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "Kernel: {{ ansible_facts['kernel'] }}"
+          - "Updates waiting: {{ (upgradable.stdout_lines | length) - 1 }}"
+          - "Root disk free: {{ (ansible_facts['mounts'] | selectattr('mount', 'equalto', '/') | first).size_available | human_readable }}"

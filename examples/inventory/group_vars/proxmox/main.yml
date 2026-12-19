@@ -1,0 +1,3 @@
+---
+# Proxmox nodes. The web interface only answers these sources (baseline.yml).
+pveproxy_allow: "127.0.0.1,10.20.14.0/28,10.20.3.24/29,10.20.5.0/29"

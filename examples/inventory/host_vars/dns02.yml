@@ -1,0 +1,12 @@
+---
+# Technitium DNS resolver
+ct_vmid: 2007
+ct_cores: 2
+ct_memory: 1024
+ct_tags:
+  - dns
+ct_protection: true
+ct_cert_deploy: true                          # gets the wildcard certificate from acme01
+ct_cert_format: pfx                           # Technitium wants a PFX file
+ct_cert_reload: /usr/bin/systemctl is-active dns   # Technitium picks up the new file itself
+ct_cert_group: dns-server                     # Technitium runs as dns-server

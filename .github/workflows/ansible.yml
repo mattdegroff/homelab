@@ -1,0 +1,62 @@
+---
+# Lint and syntax-check the Ansible code (and its Python plugins) on every pull request.
+# Runs on GitHub-hosted runners only: it never reaches the LAN, and it needs no
+# secrets. The vault is never decrypted; syntax checks don't need its values.
+name: Ansible checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ansible:
+    runs-on: ubuntu-latest
+    env:
+      # ansible.cfg asks Bitwarden for the vault password; CI has no Bitwarden.
+      ANSIBLE_VAULT_PASSWORD_FILE: ${{ github.workspace }}/.ci-vault-pass
+      # The real inventory is private; CI checks against the example one.
+      ANSIBLE_INVENTORY: ${{ github.workspace }}/examples/inventory/inventory.ini
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install Ansible, ansible-lint, ruff and pytest
+        run: pip install "ansible-core==2.22.*" "ansible-lint==26.11.*" "ruff==0.17.*" "pytest==9.*"
+
+      - name: Install collections
+        run: ansible-galaxy collection install -r ansible/requirements.yml
+
+      - name: Dummy vault password (the vault stays encrypted)
+        run: |
+          printf '#!/bin/sh\necho ci-dummy\n' > "$ANSIBLE_VAULT_PASSWORD_FILE"
+          chmod +x "$ANSIBLE_VAULT_PASSWORD_FILE"
+
+      - name: Syntax-check every playbook
+        working-directory: ansible
+        run: |
+          status=0
+          for p in *.yml; do
+            [ "$p" = requirements.yml ] && continue
+            echo "::group::$p"
+            ansible-playbook --syntax-check "$p" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Run ansible-lint
+        run: ansible-lint
+
+      - name: Run ruff on the Python plugins
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Test the filter plugins (against examples/, never the LAN)
+        run: pytest tests

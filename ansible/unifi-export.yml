@@ -1,0 +1,63 @@
+---
+# Export the UniFi firewall setup to YAML under unifi/, for review and diffs.
+# Files mirror the API's paths:
+#   unifi/firewall/zones.yml             every zone and its networks
+#   unifi/firewall/policies.yml          user-defined policies
+#   unifi/firewall/policies-system.yml   UniFi's built-in default policies
+#   unifi/firewall/policies-derived.yml  policies UniFi generates from other settings
+#                                        (the system and derived files are a record
+#                                        of what the firewall does beyond your policies)
+#   unifi/traffic-matching-lists.yml     address and port lists
+# Zones, networks, lists, VPN servers and WANs are referred to by name, not ID, and
+# your policies are listed in rule order for each source and destination zone
+# (afterSystemDefined: true marks one that sits after UniFi's built-in policies).
+# unifi-push.yml pushes zones.yml, policies.yml and traffic-matching-lists.yml back.
+#
+#   ansible-playbook unifi-export.yml                  write the files
+#   ansible-playbook unifi-export.yml --check --diff   show what would change
+# Read-only toward UniFi: only GET requests to the Network integration API.
+# Output is sorted (keys, and lists by stable fields) so diffs only show real changes;
+# filter_plugins/stable_yaml.py writes it as lint-clean YAML. The reading is shared with
+# unifi-push.yml (tasks/unifi-read.yml).
+
+- name: Export UniFi firewall configuration
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars/unifi.yml
+  vars:
+    unifi_headers:
+      X-API-KEY: "{{ vault_unifi_api_key_read }}"
+      Accept: application/json
+
+  tasks:
+    - name: Read UniFi
+      ansible.builtin.import_tasks: tasks/unifi-read.yml
+
+    - name: Output folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ unifi_out }}"
+        - "{{ unifi_out }}/firewall"
+
+    - name: Write the export files
+      ansible.builtin.copy:
+        dest: "{{ unifi_out }}/{{ item.file }}"
+        content: |
+          # {{ item.header }}
+          {{ unifi_state.model[item.part] | to_stable_yaml }}
+        mode: "0644"
+      loop:
+        - {file: firewall/zones.yml, part: zones, header: "{{ unifi_header_pushed }}"}
+        - {file: firewall/policies.yml, part: policies, header: "{{ unifi_header_pushed }}"}
+        - {file: traffic-matching-lists.yml, part: lists, header: "{{ unifi_header_pushed }}"}
+        - {file: firewall/policies-system.yml, part: policies-system, header: "{{ unifi_header_record }}"}
+        - {file: firewall/policies-derived.yml, part: policies-derived, header: "{{ unifi_header_record }}"}
+      loop_control:
+        label: "{{ item.file }}"
+      vars:
+        unifi_header_pushed: Exported by ansible/unifi-export.yml; edit it, then push it with unifi-push.yml.
+        unifi_header_record: Exported by ansible/unifi-export.yml, as a record. Don't edit by hand.

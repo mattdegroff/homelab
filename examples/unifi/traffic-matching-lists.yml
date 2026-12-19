@@ -1,0 +1,15 @@
+# Example, with made-up values: the format unifi-export.yml writes and
+# unifi-push.yml pushes. The real files are in the private repo.
+---
+- items:
+    - type: IP_ADDRESS
+      value: 10.20.2.3
+  name: resolvers
+  type: IPV4_ADDRESSES
+- items:
+    - type: PORT_NUMBER
+      value: 80
+    - type: PORT_NUMBER
+      value: 443
+  name: web
+  type: PORTS

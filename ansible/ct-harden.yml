@@ -1,0 +1,101 @@
+# Hardening for every container. Run on its own any time to re-apply:
+#   ansible-playbook ct-harden.yml            (all containers)
+#   ansible-playbook ct-harden.yml -l dns02   (one)
+
+- name: Harden containers
+  hosts: containers
+  become: true
+  tasks:
+    - name: Update everything
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: dist
+
+    - name: Install automatic security updates
+      ansible.builtin.apt:
+        name: unattended-upgrades
+
+    - name: Turn on automatic security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        mode: "0644"
+
+    - name: Remove the mail server the template ships with
+      ansible.builtin.apt:
+        name: postfix
+        state: absent
+        purge: true
+
+    - name: Time zone
+      community.general.timezone:
+        name: America/New_York
+
+    - name: Mac key, only from Home and the VPN
+      ansible.builtin.copy:
+        dest: /home/matt/.ssh/authorized_keys
+        content: |
+          from="{{ admin_from }}" {{ lookup('file', 'files/keys/mac.pub') }}
+        owner: matt
+        group: matt
+        mode: "0600"
+
+    # Containers that serve HTTPS get the wildcard certificate pushed from acme01.
+    # certdeploy can only write /etc/ssl/lab and run one reload command.
+    - name: Certificate delivery account
+      when: ct_cert_deploy | default(false) | bool
+      block:
+        - name: Certificate delivery user (certdeploy)
+          ansible.builtin.user:
+            name: certdeploy
+            shell: /bin/sh
+            password_lock: true
+
+        - name: Certificate delivery accepts only acme01's key
+          ansible.posix.authorized_key:
+            user: certdeploy
+            key: "{{ lookup('file', 'files/keys/acme01.pub') }}"
+            key_options: >-
+              from="{{ hostvars.acme01.ansible_host }}",restrict
+            exclusive: true
+
+        - name: Certificate folder
+          ansible.builtin.file:
+            path: /etc/ssl/lab
+            state: directory
+            owner: certdeploy
+            group: "{{ ct_cert_group | default('root') }}"
+            mode: "2750"   # new files take the folder's group
+
+        - name: Certificate delivery may reload the web service, nothing else
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/certdeploy
+            content: "certdeploy ALL=(root) NOPASSWD: {{ ct_cert_reload | default('/usr/bin/systemctl reload nginx') }}\n"
+            mode: "0440"
+            validate: visudo -cf %s
+
+    - name: SSH settings
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-hardening.conf
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          AllowUsers matt{{ ' certdeploy' if ct_cert_deploy | default(false) | bool else '' }}
+          X11Forwarding no
+        mode: "0644"
+      notify: Reload ssh
+
+    - name: Remove root's SSH key (the Proxmox console still works)
+      ansible.builtin.file:
+        path: /root/.ssh/authorized_keys
+        state: absent
+
+  handlers:
+    # Debian 13 starts sshd from ssh.socket. A reload makes sshd re-bind port 22,
+    # which the socket already holds, so restart instead. Open sessions stay up.
+    - name: Reload ssh
+      ansible.builtin.shell: sshd -t && systemctl restart ssh
+      changed_when: true

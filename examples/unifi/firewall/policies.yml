@@ -1,0 +1,64 @@
+# Example, with made-up values: the format unifi-export.yml writes and
+# unifi-push.yml pushes. The real files are in the private repo.
+# Within each source and destination zone, the order here is the rule order.
+---
+- action:
+    allowReturnTraffic: true
+    type: ALLOW
+  afterSystemDefined: true
+  description: ''
+  destination:
+    trafficFilter:
+      portFilter:
+        matchOpposite: false
+        trafficMatchingList: web
+        type: TRAFFIC_MATCHING_LIST
+      type: PORT
+    zone: Services
+  enabled: true
+  ipProtocolScope:
+    ipVersion: IPV4
+  loggingEnabled: false
+  name: Allow VPN web
+  reportFlowEnabled: true
+  source:
+    trafficFilter:
+      type: VPN_SERVER
+      vpnServerFilter:
+        matchOpposite: false
+        vpnServers:
+          - Phone VPN
+    zone: Vpn
+- action:
+    allowReturnTraffic: true
+    type: ALLOW
+  description: ''
+  destination:
+    trafficFilter:
+      ipAddressFilter:
+        matchOpposite: false
+        trafficMatchingList: resolvers
+        type: TRAFFIC_MATCHING_LIST
+      type: IP_ADDRESS
+    zone: Services
+  enabled: true
+  ipProtocolScope:
+    ipVersion: IPV4_AND_IPV6
+  loggingEnabled: false
+  name: Allow Workshop resolvers
+  reportFlowEnabled: true
+  source:
+    zone: Workshop
+- action:
+    type: BLOCK
+  description: ''
+  destination:
+    zone: Services
+  enabled: true
+  ipProtocolScope:
+    ipVersion: IPV4_AND_IPV6
+  loggingEnabled: true
+  name: Block Workshop -> Services
+  reportFlowEnabled: true
+  source:
+    zone: Workshop

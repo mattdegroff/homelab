@@ -1,0 +1,243 @@
+# Wildcard certificate for the lab, from Let's Encrypt via Cloudflare DNS.
+#   ansible-playbook acme.yml
+# acme01 holds the Cloudflare token and the private key; nothing else does.
+# acme.sh renews daily-checked, ~30 days before expiry, from a systemd timer.
+
+- name: Wildcard certificate on acme01
+  hosts: acme01
+  become: true
+  vars:
+    acme_sh_version: "3.1.1"
+    acme_home: /opt/acme.sh
+    acme_config: /etc/acme.sh
+    acme_domain: "{{ dns_zone }}"
+    acme_cert_dir: "{{ acme_config }}/certs/{{ acme_domain }}_ecc"
+    acme_cmd: "{{ acme_home }}/acme.sh --home {{ acme_home }} --config-home {{ acme_config }}"
+    acme_nas_host: "nas01.{{ dns_zone }}"   # by name, so renewals can verify DSM's certificate
+    acme_nas_port: 5001
+  tasks:
+    - name: Tools
+      ansible.builtin.apt:
+        name: [git, curl, socat, openssl, ca-certificates]
+
+    # Clone the pinned tag once. update: false leaves an existing clone alone,
+    # because a shallow clone of a tag can't be updated in place.
+    # To upgrade acme.sh: bump acme_sh_version and delete /usr/local/src/acme.sh.
+    - name: Get acme.sh source (pinned release)
+      ansible.builtin.git:
+        repo: https://github.com/acmesh-official/acme.sh.git
+        dest: /usr/local/src/acme.sh
+        version: "{{ acme_sh_version }}"
+        depth: 1
+        update: false
+
+    - name: Install acme.sh
+      ansible.builtin.command:
+        cmd: >-
+          ./acme.sh --install --nocron --no-profile
+          --home {{ acme_home }} --config-home {{ acme_config }}
+          --cert-home {{ acme_config }}/certs
+        chdir: /usr/local/src/acme.sh
+        creates: "{{ acme_home }}/acme.sh"
+
+    - name: Settings folder is root-only
+      ansible.builtin.file:
+        path: "{{ acme_config }}"
+        state: directory
+        mode: "0700"
+
+    - name: Use Let's Encrypt
+      ansible.builtin.command: "{{ acme_cmd }} --set-default-ca --server letsencrypt"
+      changed_when: false
+
+    - name: Issue the wildcard certificate, first time only, for *.{{ acme_domain }}
+      ansible.builtin.command: >-
+        {{ acme_cmd }} --issue --dns dns_cf
+        -d {{ acme_domain }} -d '*.{{ acme_domain }}'
+        --keylength ec-256
+      args:
+        creates: "{{ acme_cert_dir }}/fullchain.cer"
+      environment:
+        CF_Token: "{{ vault_cloudflare_token }}"
+        CF_Zone_ID: "{{ dns_cf_zone_id }}"
+      no_log: true
+
+    # acme.sh saved its own copy of the token at first issue (CF_Token in the
+    # certificate's .conf) and renewals use only that copy, never the vault.
+    # Keep it in step, so a rotated token reaches renewals: rotate, update the
+    # vault, run this playbook.
+    - name: Certificate settings file
+      ansible.builtin.stat:
+        path: "{{ acme_cert_dir }}/{{ acme_domain }}.conf"
+      register: acme_domain_conf
+
+    - name: Renewals use the current Cloudflare token
+      ansible.builtin.lineinfile:
+        path: "{{ acme_cert_dir }}/{{ acme_domain }}.conf"
+        regexp: "^CF_Token="
+        line: "CF_Token='{{ vault_cloudflare_token }}'"
+      when: acme_domain_conf.stat.exists
+      no_log: true
+
+    - name: Daily renewal check
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/acme-renew.service
+        content: |
+          [Unit]
+          Description=Renew certificates with acme.sh
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart={{ acme_cmd }} --cron
+        mode: "0644"
+
+    - name: Daily renewal timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/acme-renew.timer
+        content: |
+          [Unit]
+          Description=Daily acme.sh renewal check
+
+          [Timer]
+          OnCalendar=daily
+          RandomizedDelaySec=2h
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+        mode: "0644"
+
+    - name: Timer on
+      ansible.builtin.systemd:
+        name: acme-renew.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # --- Delivery to other containers -------------------------------------
+    - name: Key acme01 uses to push certificates
+      community.crypto.openssh_keypair:
+        path: /root/.ssh/certdeploy
+        type: ed25519
+        comment: acme01 certdeploy
+
+    - name: Save the public key in the repo (ct-harden.yml installs it)
+      ansible.builtin.fetch:
+        src: /root/.ssh/certdeploy.pub
+        dest: files/keys/acme01.pub
+        flat: true
+
+    - name: Where to deliver (every host with ct_cert_deploy true)
+      ansible.builtin.copy:
+        dest: "{{ acme_config }}/deploy-targets"
+        content: |
+          # host|format|reload command   (written by Ansible; format is pem or pfx)
+          {% for h in groups['containers'] if hostvars[h].ct_cert_deploy | default(false) | bool %}
+          {% set hv = hostvars[h] %}
+          {{ hv.ansible_host }}|{{ hv.ct_cert_format | default('pem') }}|{{ hv.ct_cert_reload | default('/usr/bin/systemctl reload nginx') }}
+          {% endfor %}
+        mode: "0600"
+
+    - name: Delivery script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/lab-cert-deploy
+        mode: "0700"
+        content: |
+          #!/bin/sh
+          # Copies the wildcard certificate to each target and reloads its web service.
+          # Run by acme.sh after every renewal, or by hand.
+          set -eu
+          D={{ acme_cert_dir }}
+          SSH="-i /root/.ssh/certdeploy -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+          rc=0
+          T=$(mktemp); grep -v '^#' {{ acme_config }}/deploy-targets > "$T"
+          # PFX bundle for services that want one (Technitium). No password: the file
+          # sits in a folder only certdeploy and root can open.
+          PFX=$(mktemp)
+          openssl pkcs12 -export -inkey "$D/{{ acme_domain }}.key" -in "$D/fullchain.cer" \
+            -out "$PFX" -passout pass:
+          while IFS='|' read -r host format reload; do
+            [ -n "$host" ] || continue
+            if [ "$format" = pfx ]; then
+              copy() { scp -p -q $SSH "$PFX" "certdeploy@$host:/etc/ssl/lab/lab.pfx"; }
+            else
+              copy() { scp -p -q $SSH "$D/fullchain.cer" "certdeploy@$host:/etc/ssl/lab/fullchain.pem" &&
+                       scp -p -q $SSH "$D/{{ acme_domain }}.key" "certdeploy@$host:/etc/ssl/lab/key.pem"; }
+            fi
+            # -n: without it ssh swallows the rest of the target list from stdin
+            # Group-readable so a service running as its own user (Technitium) can read it.
+            if copy && ssh -n $SSH "certdeploy@$host" "chmod 640 /etc/ssl/lab/* && sudo $reload" >/dev/null; then
+              echo "delivered to $host"
+            else
+              echo "FAILED for $host" >&2; rc=1
+            fi
+          done < "$T"
+          rm -f "$T" "$PFX"
+          exit $rc
+
+    - name: Run delivery after every renewal
+      ansible.builtin.command: >-
+        {{ acme_cmd }} --install-cert -d {{ acme_domain }} --ecc
+        --reloadcmd /usr/local/bin/lab-cert-deploy
+      changed_when: false
+      when: acme_deploy | default(false) | bool
+
+    - name: Deliver now
+      ansible.builtin.command: /usr/local/bin/lab-cert-deploy
+      register: delivered
+      changed_when: true
+      when: acme_deploy | default(false) | bool
+
+    - name: Delivery result
+      ansible.builtin.debug:
+        msg: "{{ delivered.stdout_lines + delivered.stderr_lines }}"
+      when: acme_deploy | default(false) | bool
+
+    # --- The NAS: acme.sh's Synology hook installs the certificate through DSM.
+    # acme.sh remembers these settings and repeats the deploy after each renewal.
+    # It saves the password after each successful login, so after rotating it,
+    # run with -e acme_deploy=true once to give renewals the new one.
+    - name: Install on the NAS (DSM)
+      ansible.builtin.command: >-
+        {{ acme_cmd }} --deploy -d {{ acme_domain }} --ecc --deploy-hook synology_dsm
+      environment:
+        SYNO_SCHEME: https
+        SYNO_HOSTNAME: "{{ acme_nas_host }}"
+        SYNO_PORT: "{{ acme_nas_port }}"
+        SYNO_USERNAME: certdeploy
+        SYNO_PASSWORD: "{{ vault_nas_certdeploy_password }}"
+        SYNO_CERTIFICATE: "{{ acme_domain }} wildcard (acme01)"
+        SYNO_CREATE: "1"
+        # DSM enforces 2FA for admins. First run only: -e nas_otp=<6-digit code>.
+        # acme.sh then registers acme01 as a trusted device and renews without a code.
+        SYNO_OTP_CODE: "{{ nas_otp | default('') }}"
+        SYNO_DEVICE_NAME: acme01
+      register: nas_deploy
+      changed_when: true
+      failed_when: false
+      no_log: true
+      when:
+        - acme_deploy | default(false) | bool
+        - vault_nas_certdeploy_password is defined
+
+    - name: NAS result
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'installed on the NAS' if nas_deploy.rc == 0
+             else ['NAS FAILED, rc=' ~ nas_deploy.rc]
+                  + (nas_deploy.stdout_lines | default([]))[-15:]
+                  + (nas_deploy.stderr_lines | default([]))[-10:] }}
+      failed_when: nas_deploy.rc != 0
+      when: nas_deploy is not skipped
+
+    - name: Certificate details
+      ansible.builtin.command: >-
+        openssl x509 -in {{ acme_cert_dir }}/fullchain.cer -noout -subject -ext subjectAltName -enddate
+      register: cert_info
+      changed_when: false
+
+    - name: Show certificate
+      ansible.builtin.debug:
+        msg: "{{ cert_info.stdout_lines }}"

@@ -1,0 +1,12 @@
+---
+# Collections the playbooks use. Installed by bootstrap.sh and by CI:
+#   ansible-galaxy collection install -r requirements.yml
+collections:
+  - name: ansible.posix
+    version: ">=2.2.2,<3.0.0"
+  - name: community.crypto
+    version: ">=3.5.1,<4.0.0"
+  - name: community.general
+    version: ">=14.0.1,<15.0.0"
+  - name: community.proxmox
+    version: ">=2.1.0,<3.0.0"

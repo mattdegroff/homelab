@@ -1,0 +1,34 @@
+# Example, with made-up values: the format unifi-export.yml writes and
+# unifi-push.yml pushes. The real files are in the private repo.
+---
+- metadata:
+    configurable: false
+    origin: SYSTEM_DEFINED
+  name: External
+  networks: []
+  unnamedMembers: 1
+  wans:
+    - Internet 1
+- metadata:
+    configurable: true
+    origin: SYSTEM_DEFINED
+  name: Internal
+  networks:
+    - Default
+- metadata:
+    origin: USER_DEFINED
+  name: Services
+  networks:
+    - services
+- metadata:
+    configurable: false
+    origin: SYSTEM_DEFINED
+  name: Vpn
+  networks: []
+  vpnServers:
+    - Phone VPN
+- metadata:
+    origin: USER_DEFINED
+  name: Workshop
+  networks:
+    - workshop

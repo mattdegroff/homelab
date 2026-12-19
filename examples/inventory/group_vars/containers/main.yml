@@ -1,0 +1,24 @@
+---
+# Defaults for every container. Override any of them in host_vars/<name>.yml.
+#
+# Naming: <role><two digits>, lowercase (dns01, dns02, acme01). The same name is
+# the Proxmox hostname, the inventory name and the DNS record under ct_domain.
+# Container ID: VLAN number then the IP's last octet (10.20.2.7 on VLAN 20 -> 2007).
+ct_template: "local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst"
+ct_node: pve01
+ct_storage: local-lvm
+ct_disk_gb: 8
+ct_cores: 1
+ct_memory: 512
+ct_swap: 512
+
+# Network: Servers VLAN
+ct_bridge: vmbr0
+ct_vlan: 20
+ct_prefix: 28
+ct_gateway: 10.20.2.1
+ct_nameservers: "10.20.2.3 10.20.2.7"
+ct_domain: "{{ dns_zone }}"
+
+# New containers have new host keys; accept them the first time only.
+ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"

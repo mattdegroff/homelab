@@ -1,0 +1,6 @@
+---
+# Gets and renews the wildcard certificate, and installs it on services.
+ct_vmid: 2005
+ct_tags:
+  - acme
+ct_protection: true

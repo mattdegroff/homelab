@@ -1,0 +1,9 @@
+---
+# Example only. In a real inventory this file is encrypted with ansible-vault.
+vault_proxmox_token_id: example
+vault_proxmox_token_secret: example
+vault_technitium_token: example
+vault_cloudflare_token: example
+vault_nas_certdeploy_password: example
+vault_unifi_api_key_read: example
+vault_unifi_api_key_write: example

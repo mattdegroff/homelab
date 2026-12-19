@@ -1,0 +1,17 @@
+# Never commit vault exports, keys, or secrets
+# Environment data lives in the private repo; never here.
+# Real UniFi exports belong in the private repo; only the made-up example is kept here.
+unifi/
+!examples/unifi/
+inventory.ini
+!examples/**/inventory.ini
+bitwarden-*.json
+*.pem
+*_ed25519
+*_rsa
+id_*
+!*.pub
+.vault_pass*
+.DS_Store
+.ci-vault-pass
+__pycache__/

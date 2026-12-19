@@ -1,0 +1,20 @@
+---
+# Shared by unifi-export.yml and unifi-push.yml. Each playbook sets unifi_headers
+# with its own API key: the export's can only read.
+unifi_api: "https://{{ unifi_host }}/proxy/network/integration/v1"
+# The UDM still has its self-signed unifi.local certificate, which doesn't
+# match its name or IP, so it can't be verified yet.
+unifi_validate_certs: false
+# unifi/ next to the inventory folder: the private repo, not this one.
+unifi_out: "{{ ansible_inventory_sources | first | dirname }}/../unifi"
+# Entries per request; the API allows up to 200. Longer lists are fetched in pages.
+unifi_limit: 200
+unifi_endpoints:
+  - firewall/zones
+  - firewall/policies
+  - traffic-matching-lists
+  # Only to put names to IDs; not written out.
+  - networks
+  - vpn/servers
+  - vpn/site-to-site-tunnels
+  - wans

@@ -1,0 +1,205 @@
+# Make Technitium's internal zone match the inventory and group_vars/all/dns.yml.
+#   ansible-playbook dns-records.yml
+# Adds or fixes A records (with PTRs) and CNAMEs. Never deletes anything; records
+# it doesn't manage are listed at the end so you can tidy them by hand.
+
+- name: Internal DNS records
+  hosts: localhost
+  gather_facts: false
+  vars:
+    api_headers:
+      Authorization: "Bearer {{ vault_technitium_token }}"
+  tasks:
+    - name: Records wanted, from the inventory plus dns.yml
+      ansible.builtin.set_fact:
+        wanted_a: "{{ wanted_a | default(dns_static_records) + [{'name': item, 'ip': hostvars[item].ansible_host}] }}"
+      loop: "{{ groups['proxmox'] | default([]) + groups['containers'] | default([]) }}"
+
+    - name: Zones on the primary
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/list"
+        headers: "{{ api_headers }}"
+        validate_certs: true
+      register: zones
+      check_mode: false   # read-only; runs in --check too
+      no_log: true
+      failed_when: zones.json.status | default('') != 'ok'
+
+    - name: Find the cluster catalog zone
+      ansible.builtin.set_fact:
+        catalog: "{{ (zones.json.response.zones | selectattr('type', 'equalto', 'Catalog') | map(attribute='name') | first) | default('') }}"
+        zone_names: "{{ zones.json.response.zones | map(attribute='name') | list }}"
+
+    - name: Create the reverse zone in the cluster catalog
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/create"
+        method: POST
+        headers: "{{ api_headers }}"
+        body_format: form-urlencoded
+        body:
+          zone: "{{ dns_reverse_zone }}"
+          type: Primary
+          catalog: "{{ catalog }}"
+        validate_certs: true
+      register: created
+      changed_when: true
+      failed_when: created.json.status | default('') != 'ok'
+      when: dns_reverse_zone not in zone_names
+      no_log: true
+
+    - name: Reverse zone's catalog membership
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/options/get?zone={{ dns_reverse_zone }}"
+        headers: "{{ api_headers }}"
+        validate_certs: true
+      register: rev_opts
+      check_mode: false   # read-only; runs in --check too
+      no_log: true
+
+    - name: Put the reverse zone in the cluster catalog
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/options/set"
+        method: POST
+        headers: "{{ api_headers }}"
+        body_format: form-urlencoded
+        body:
+          zone: "{{ dns_reverse_zone }}"
+          catalog: "{{ catalog }}"
+        validate_certs: true
+      register: set_cat
+      changed_when: true
+      failed_when: set_cat.json.status | default('') != 'ok'
+      when: catalog | length > 0 and (rev_opts.json.response.catalog | default('')) != catalog
+      no_log: true
+
+    - name: Current records
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/records/get?domain={{ item }}&zone={{ item }}&listZone=true"
+        headers: "{{ api_headers }}"
+        validate_certs: true
+      loop:
+        - "{{ dns_zone }}"
+        - "{{ dns_reverse_zone }}"
+      register: current
+      check_mode: false   # read-only; runs in --check too
+      no_log: true
+
+    - name: Index what's there
+      ansible.builtin.set_fact:
+        # The cluster owns its nodes' records (dns01, dns02); leave those alone.
+        cluster_owned: >-
+          {{ current.results[0].json.response.records
+             | selectattr('comments', 'defined') | selectattr('comments', 'search', 'Cluster managed')
+             | map(attribute='name') | unique | list }}
+        have_a: >-
+          {{ dict(current.results[0].json.response.records | selectattr('type', 'equalto', 'A')
+                  | map(attribute='name')
+                  | zip(current.results[0].json.response.records | selectattr('type', 'equalto', 'A')
+                        | map(attribute='rData.ipAddress'))) }}
+        have_cname: >-
+          {{ dict(current.results[0].json.response.records | selectattr('type', 'equalto', 'CNAME')
+                  | map(attribute='name')
+                  | zip(current.results[0].json.response.records | selectattr('type', 'equalto', 'CNAME')
+                        | map(attribute='rData.cname'))) }}
+        have_ptr: >-
+          {{ dict(current.results[1].json.response.records | selectattr('type', 'equalto', 'PTR')
+                  | map(attribute='name')
+                  | zip(current.results[1].json.response.records | selectattr('type', 'equalto', 'PTR')
+                        | map(attribute='rData.ptrName'))) }}
+
+    # uri can't predict changes, so in --check the writes below are skipped.
+    # These say what they would do; "ok" means it would change, "skipping" means
+    # it's already right.
+    - name: "Check mode: A records (and PTRs) that would be added or fixed"
+      ansible.builtin.debug:
+        msg: "{{ fqdn }} -> {{ item.ip }} (now: A {{ have_a.get(fqdn, 'none') }}, PTR {{ have_ptr.get(ptr_name, 'none') }})"
+      vars:
+        fqdn: "{{ item.name }}.{{ dns_zone }}"
+        ptr_name: "{{ (item.ip.split('.') | reverse | join('.')) }}.in-addr.arpa"
+      loop: "{{ wanted_a }}"
+      loop_control:
+        label: "{{ item.name }} -> {{ item.ip }}"
+      when:
+        - ansible_check_mode
+        - fqdn not in cluster_owned
+        - have_a.get(fqdn) != item.ip or have_ptr.get(ptr_name) != fqdn
+
+    - name: "Check mode: CNAMEs that would be added or fixed"
+      ansible.builtin.debug:
+        msg: "{{ item.name }}.{{ dns_zone }} -> {{ item.target }}.{{ dns_zone }} (now: {{ have_cname.get(item.name ~ '.' ~ dns_zone, 'none') }})"
+      loop: "{{ dns_cnames }}"
+      loop_control:
+        label: "{{ item.name }} -> {{ item.target }}"
+      when:
+        - ansible_check_mode
+        - have_cname.get(item.name ~ '.' ~ dns_zone) != item.target ~ '.' ~ dns_zone
+
+    - name: A records (and their PTRs)
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/records/add"
+        method: POST
+        headers: "{{ api_headers }}"
+        body_format: form-urlencoded
+        body:
+          zone: "{{ dns_zone }}"
+          domain: "{{ fqdn }}"
+          type: A
+          ttl: 3600
+          overwrite: "true"
+          ipAddress: "{{ item.ip }}"
+          ptr: "true"
+        validate_certs: true
+      vars:
+        fqdn: "{{ item.name }}.{{ dns_zone }}"
+        ptr_name: "{{ (item.ip.split('.') | reverse | join('.')) }}.in-addr.arpa"
+      loop: "{{ wanted_a }}"
+      loop_control:
+        label: "{{ item.name }} -> {{ item.ip }}"
+      when:
+        - fqdn not in cluster_owned
+        - have_a.get(fqdn) != item.ip or have_ptr.get(ptr_name) != fqdn
+      register: add_a
+      changed_when: add_a.json.status | default('') == 'ok'
+      failed_when: false
+      no_log: true
+
+    - name: CNAMEs
+      ansible.builtin.uri:
+        url: "{{ dns_api }}/api/zones/records/add"
+        method: POST
+        headers: "{{ api_headers }}"
+        body_format: form-urlencoded
+        body:
+          zone: "{{ dns_zone }}"
+          domain: "{{ item.name }}.{{ dns_zone }}"
+          type: CNAME
+          ttl: 3600
+          overwrite: "true"
+          cname: "{{ item.target }}.{{ dns_zone }}"
+        validate_certs: true
+      loop: "{{ dns_cnames }}"
+      loop_control:
+        label: "{{ item.name }} -> {{ item.target }}"
+      when: have_cname.get(item.name ~ '.' ~ dns_zone) != item.target ~ '.' ~ dns_zone
+      register: add_cname
+      changed_when: add_cname.json.status | default('') == 'ok'
+      failed_when: false
+      no_log: true
+
+    - name: Problems (Technitium's error messages; no secrets)
+      ansible.builtin.debug:
+        msg: "{{ item.item.name }}: {{ item.json.errorMessage | default('HTTP ' ~ item.status) }}"
+      loop: "{{ (add_a.results | default([])) + (add_cname.results | default([])) }}"
+      loop_control:
+        label: "{{ item.item.name | default('') }}"
+      when: item is not skipped and (item.json.status | default('')) != 'ok'
+      failed_when: true
+      ignore_errors: false
+
+    - name: Records in the zone that Ansible doesn't manage
+      ansible.builtin.debug:
+        msg: >-
+          {{ (have_a.keys() | list + have_cname.keys() | list)
+             | difference(wanted_a | map(attribute='name') | map('regex_replace', '$', '.' ~ dns_zone) | list)
+             | difference(dns_cnames | map(attribute='name') | map('regex_replace', '$', '.' ~ dns_zone) | list)
+             | difference(cluster_owned) }}

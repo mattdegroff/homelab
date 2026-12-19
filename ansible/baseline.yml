@@ -1,0 +1,90 @@
+- name: Proxmox node baseline
+  hosts: proxmox
+  become: true
+  # admin_from (group_vars/all) and pveproxy_allow (group_vars/proxmox) come from the inventory.
+
+  tasks:
+    - name: Sudo is installed
+      ansible.builtin.apt:
+        name: sudo
+        state: present
+
+    - name: Admin accounts exist and can use sudo
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: sudo
+        append: true
+        shell: /bin/bash
+      loop: [matt]
+
+    - name: .ssh folders are private
+      ansible.builtin.file:
+        path: "/home/{{ item }}/.ssh"
+        state: directory
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "0700"
+      loop: [matt]
+
+    - name: Mac key for matt, only from Home and the VPN
+      ansible.builtin.copy:
+        dest: /home/matt/.ssh/authorized_keys
+        content: |
+          from="{{ admin_from }}" {{ lookup('file', 'files/keys/mac.pub') }}
+        owner: matt
+        group: matt
+        mode: "0600"
+
+    - name: SSH accepts keys only
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-hardening.conf
+        content: |
+          PermitRootLogin prohibit-password
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Check and reload SSH
+
+    - name: Web interface only answers Home, the VPN and the cluster
+      ansible.builtin.copy:
+        dest: /etc/default/pveproxy
+        content: |
+          ALLOW_FROM="{{ pveproxy_allow }}"
+          DENY_ALL=1
+          POLICY="allow"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart pveproxy
+
+    # Proxmox shows this under node -> System -> DNS. Both local resolvers first,
+    # Quad9 only if both are down.
+    - name: DNS servers and search domain
+      ansible.builtin.copy:
+        dest: /etc/resolv.conf
+        content: |
+          search {{ dns_zone }}
+          {% for ns in dns_resolvers + ['9.9.9.11'] %}
+          nameserver {{ ns }}
+          {% endfor %}
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Backups build temp files on local disk
+      ansible.builtin.lineinfile:
+        path: /etc/vzdump.conf
+        regexp: '^tmpdir:'
+        line: 'tmpdir: /var/tmp'
+
+  handlers:
+    - name: Check and reload SSH
+      ansible.builtin.shell: sshd -t && systemctl reload ssh
+      changed_when: true
+
+    - name: Restart pveproxy
+      ansible.builtin.systemd:
+        name: pveproxy
+        state: restarted

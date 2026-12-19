@@ -1,0 +1,58 @@
+---
+# One stage of unifi-push.yml (unifi_stage): read UniFi if needed, plan, show, apply.
+
+# Read before the first stage, and again after any stage that changed something
+# (never needed in --check, where nothing changes). An include, not an import:
+# skipped imported tasks would still overwrite their registered results.
+- name: Read UniFi before {{ unifi_stage }}
+  when: unifi_step is not defined or (not ansible_check_mode and unifi_step.ops | length > 0)
+  ansible.builtin.include_tasks: unifi-read.yml
+
+- name: Plan {{ unifi_stage }}
+  ansible.builtin.set_fact:
+    unifi_step: "{{ unifi_desired | unifi_plan(unifi_state, unifi_stage, unifi_prune | bool, ansible_check_mode) }}"
+
+- name: Changes in {{ unifi_stage }}
+  ansible.builtin.debug:
+    msg: "{{ item.changes if item.changes else item.method }}"
+  loop: "{{ unifi_step.ops }}"
+  loop_control:
+    label: "{{ item.label }}"
+
+- name: Notes from {{ unifi_stage }}
+  ansible.builtin.debug:
+    msg: "{{ unifi_step.notes }}"
+  when: unifi_step.notes | length > 0
+
+- name: Apply {{ unifi_stage }}
+  ansible.builtin.uri:
+    url: "{{ unifi_api }}/sites/{{ unifi_site_id }}/{{ item.path }}"
+    method: "{{ item.method }}"
+    headers: "{{ unifi_headers }}"
+    body_format: json
+    body: "{{ item.body if item.body is not none else omit }}"
+    status_code: [200, 201]
+    validate_certs: "{{ unifi_validate_certs }}"
+  loop: "{{ unifi_step.ops }}"
+  loop_control:
+    label: "{{ item.label }}"
+  register: unifi_applied
+  when: not ansible_check_mode
+  changed_when: true
+  failed_when: false
+  no_log: true   # the request holds the API key
+
+# Loops over indexes so a failure shows UniFi's message, not the request.
+- name: Every change was accepted in {{ unifi_stage }}
+  ansible.builtin.assert:
+    that: r.status in [200, 201]
+    fail_msg: >-
+      {{ r.item.label }}: HTTP {{ r.status }}{{ ': ' ~ r.json.message if r.json.message is defined else '' }}.
+      Stages before this one were applied; fix the file (or UniFi) and run again.
+    quiet: true
+  vars:
+    r: "{{ unifi_applied.results[item] }}"
+  loop: "{{ range(unifi_applied.results | default([]) | length) | list }}"
+  loop_control:
+    label: "{{ r.item.label }}"
+  when: not ansible_check_mode

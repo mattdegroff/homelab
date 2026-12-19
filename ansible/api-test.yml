@@ -1,0 +1,16 @@
+- name: Proxmox API token test
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: List nodes through the API
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:8006/api2/json/nodes"
+        headers:
+          Authorization: "PVEAPIToken=ansible@pve!{{ vault_proxmox_token_id }}={{ vault_proxmox_token_secret }}"
+        validate_certs: false
+      register: nodes
+      no_log: true
+
+    - name: Show what the token can see
+      ansible.builtin.debug:
+        msg: "{{ nodes.json.data | map(attribute='node') | list }}"

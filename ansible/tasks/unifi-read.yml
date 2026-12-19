@@ -1,0 +1,160 @@
+---
+# Read UniFi's firewall setup into unifi_state (filter_plugins/unifi.py): the
+# files' form of everything, plus the IDs needed to change it. GET requests only.
+# Used by unifi-export.yml and unifi-push.yml (which reads again after each stage).
+# Needs: unifi_api, unifi_headers, unifi_validate_certs, unifi_limit, unifi_site.
+
+- name: Sites
+  ansible.builtin.uri:
+    url: "{{ unifi_api }}/sites?limit={{ unifi_limit }}"
+    headers: "{{ unifi_headers }}"
+    validate_certs: "{{ unifi_validate_certs }}"
+  register: unifi_sites
+  check_mode: false   # read-only; runs in --check too
+  failed_when: false
+  no_log: true
+
+- name: Site found
+  ansible.builtin.assert:
+    that:
+      - unifi_sites.status == 200
+      - unifi_site_matches | length == 1
+    fail_msg: >-
+      {{ 'HTTP ' ~ unifi_sites.status ~ ' from ' ~ unifi_api ~ '/sites'
+         if unifi_sites.status != 200
+         else 'No site with internalReference ' ~ unifi_site }}
+    quiet: true
+  vars:
+    unifi_site_matches: "{{ unifi_sites.json.data | default([]) | selectattr('internalReference', 'equalto', unifi_site) | list }}"
+
+- name: Remember the site ID
+  ansible.builtin.set_fact:
+    unifi_site_id: "{{ (unifi_sites.json.data | selectattr('internalReference', 'equalto', unifi_site) | first).id }}"
+
+# Zones, policies and lists, plus networks, VPN servers, site-to-site tunnels and
+# WANs only to put names to the IDs that zones and policies hold.
+- name: How many of each there are
+  ansible.builtin.uri:
+    url: "{{ unifi_api }}/sites/{{ unifi_site_id }}/{{ item }}?limit=1"
+    headers: "{{ unifi_headers }}"
+    validate_certs: "{{ unifi_validate_certs }}"
+  loop: "{{ unifi_endpoints }}"
+  register: unifi_sizes
+  check_mode: false   # read-only; runs in --check too
+  failed_when: false
+  no_log: true
+
+# Loops over indexes, not results, so a failure doesn't print whole responses.
+- name: Every count came back
+  ansible.builtin.assert:
+    that: r.status == 200
+    fail_msg: "{{ r.item }}: HTTP {{ r.status }}"
+    quiet: true
+  vars:
+    r: "{{ unifi_sizes.results[item] }}"
+  loop: "{{ range(unifi_sizes.results | length) | list }}"
+  loop_control:
+    label: "{{ r.item }}: {{ r.json.totalCount | default('?') }}"
+
+- name: Fetch every page
+  ansible.builtin.uri:
+    url: "{{ unifi_api }}/sites/{{ unifi_site_id }}/{{ item.1 }}?offset={{ item.0 }}&limit={{ unifi_limit }}"
+    headers: "{{ unifi_headers }}"
+    validate_certs: "{{ unifi_validate_certs }}"
+  loop: "{{ unifi_sizes.results | unifi_pages(unifi_limit) }}"
+  loop_control:
+    label: "{{ item.1 }} from {{ item.0 }}"
+  register: unifi_page_results
+  check_mode: false   # read-only; runs in --check too
+  failed_when: false
+  no_log: true
+
+- name: Every page came back
+  ansible.builtin.assert:
+    that: r.status == 200
+    fail_msg: "{{ r.item.1 }} from {{ r.item.0 }}: HTTP {{ r.status }}"
+    quiet: true
+  vars:
+    r: "{{ unifi_page_results.results[item] }}"
+  loop: "{{ range(unifi_page_results.results | default([]) | length) | list }}"
+  loop_control:
+    label: "{{ r.item.1 }} from {{ r.item.0 }}"
+
+- name: Join the pages
+  ansible.builtin.set_fact:
+    unifi_data: "{{ unifi_page_results.results | default([]) | unifi_join(unifi_endpoints) }}"
+
+# Catches entries added or removed during the read, which shift pages.
+- name: Every list is complete, with no duplicates
+  ansible.builtin.assert:
+    that: (unifi_data[r.item] | map(attribute='id') | unique | length) == r.json.totalCount
+    fail_msg: >-
+      {{ r.item }}: {{ unifi_data[r.item] | map(attribute='id') | unique | length }} unique entries
+      fetched, but the API reports {{ r.json.totalCount }}. Did something change meanwhile? Run it again.
+    quiet: true
+  vars:
+    r: "{{ unifi_sizes.results[item] }}"
+  loop: "{{ range(unifi_sizes.results | length) | list }}"
+  loop_control:
+    label: "{{ r.item }}"
+
+# The list endpoint only returns each matching list's name and type; the
+# addresses and ports come from fetching each list.
+- name: Traffic matching list contents
+  ansible.builtin.uri:
+    url: "{{ unifi_api }}/sites/{{ unifi_site_id }}/traffic-matching-lists/{{ item.id }}"
+    headers: "{{ unifi_headers }}"
+    validate_certs: "{{ unifi_validate_certs }}"
+  loop: "{{ unifi_data['traffic-matching-lists'] }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: unifi_tml
+  check_mode: false   # read-only; runs in --check too
+  failed_when: false
+  no_log: true
+
+- name: Every traffic matching list came back
+  ansible.builtin.assert:
+    that: r.status == 200
+    fail_msg: "{{ r.item.name }}: HTTP {{ r.status }}"
+    quiet: true
+  vars:
+    r: "{{ unifi_tml.results[item] }}"
+  loop: "{{ range(unifi_tml.results | default([]) | length) | list }}"
+  loop_control:
+    label: "{{ r.item.name }}"
+
+# Policies carry an index, but the rule order (and whether each of your policies
+# sits before or after UniFi's built-in ones) comes from each zone pair's ordering.
+- name: Rule order for each zone pair with your policies
+  ansible.builtin.uri:
+    url: >-
+      {{ unifi_api }}/sites/{{ unifi_site_id }}/firewall/policies/ordering?sourceFirewallZoneId={{
+      item.0 }}&destinationFirewallZoneId={{ item.1 }}
+    headers: "{{ unifi_headers }}"
+    validate_certs: "{{ unifi_validate_certs }}"
+  loop: "{{ unifi_data['firewall/policies'] | unifi_pairs }}"
+  loop_control:
+    label: "{{ unifi_zone_names[item.0] }} -> {{ unifi_zone_names[item.1] }}"
+  vars:
+    unifi_zone_names: "{{ unifi_data['firewall/zones'] | unifi_names('zones') }}"
+  register: unifi_orderings
+  check_mode: false   # read-only; runs in --check too
+  failed_when: false
+  no_log: true
+
+- name: Every rule order came back
+  ansible.builtin.assert:
+    that: r.status == 200
+    fail_msg: "rule order {{ item }}: HTTP {{ r.status }}"
+    quiet: true
+  vars:
+    r: "{{ unifi_orderings.results[item] }}"
+  loop: "{{ range(unifi_orderings.results | default([]) | length) | list }}"
+
+# Fails, naming the problem, on duplicate names or any ID it can't name.
+- name: UniFi as the files see it
+  ansible.builtin.set_fact:
+    unifi_state: >-
+      {{ unifi_data | unifi_state(unifi_tml.results | default([]) | map(attribute='json') | list,
+                                   unifi_orderings.results | default([])) }}

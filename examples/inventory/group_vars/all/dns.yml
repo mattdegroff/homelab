@@ -1,0 +1,17 @@
+---
+# Internal DNS, kept in Technitium by dns-records.yml.
+# Every host in the [proxmox] and [containers] groups gets an A record
+# automatically, so only list things Ansible doesn't manage here.
+dns_zone: home.example.com
+dns_reverse_zone: 20.10.in-addr.arpa
+# Cloudflare zone ID (not secret; the API token is in vault.yml)
+dns_cf_zone_id: "0123456789abcdef0123456789abcdef"
+dns_resolvers: [10.20.2.3, 10.20.2.7]   # dns01, dns02
+dns_api: "https://dns02.{{ dns_zone }}:53443"   # Technitium cluster primary
+
+dns_static_records:
+  - { name: udm, ip: 10.20.0.1 }
+  - { name: nas01, ip: 10.20.1.2 }
+
+dns_cnames:
+  - { name: nas, target: nas01 }

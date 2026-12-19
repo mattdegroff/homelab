@@ -1,0 +1,44 @@
+# Install Technitium DNS Server on the dns group.
+#   ansible-playbook dns.yml -l dns02
+# Re-running is safe: an existing install is left alone. To update Technitium,
+# run with -e technitium_update=true (its install script upgrades in place).
+
+- name: Technitium DNS Server
+  hosts: dns
+  become: true
+  vars:
+    technitium_update: false
+  tasks:
+    - name: Tools the installer needs
+      ansible.builtin.apt:
+        name:
+          - curl
+          - ca-certificates
+
+    - name: Is Technitium installed?
+      ansible.builtin.stat:
+        path: /opt/technitium/dns/DnsServerApp.dll
+      register: technitium
+
+    - name: Install or update with Technitium's official script
+      ansible.builtin.shell: set -o pipefail && curl -fsSL https://download.technitium.com/dns/install.sh | bash
+      args:
+        executable: /bin/bash
+      when: not technitium.stat.exists or technitium_update | bool
+      changed_when: true   # only runs when installing or updating
+
+    - name: Service is on and starts at boot
+      ansible.builtin.systemd:
+        name: dns
+        enabled: true
+        state: started
+
+    - name: Web console is answering
+      ansible.builtin.wait_for:
+        port: 5380
+        timeout: 60
+
+    - name: DNS is answering
+      ansible.builtin.wait_for:
+        port: 53
+        timeout: 60
