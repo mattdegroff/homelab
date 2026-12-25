@@ -10,6 +10,13 @@
 #   ansible-playbook unifi-push.yml                        make the changes
 #   ansible-playbook unifi-push.yml -e unifi_prune=true    also delete what the files
 #                                                          don't have
+#   ansible-playbook unifi-push.yml -e unifi_allow_protected=true
+#                                                          allow changes to the paths in
+#                                                          unifi/protected.yml
+#
+# Lockout guard: unifi/protected.yml lists the zone pairs your own access depends
+# on. If any planned change touches one, --check warns and a real run stops before
+# sending anything. It doesn't judge whether the change is safe: read it, then allow it.
 #
 # --diff adds nothing here: every change is always listed field by field.
 #
@@ -35,12 +42,37 @@
       Accept: application/json
     # Delete lists, zones and policies the files don't have (only ones you made).
     unifi_prune: false
+    # Go ahead with changes that touch a path in unifi/protected.yml.
+    unifi_allow_protected: false
+    unifi_protected_paths: "{{ lookup('ansible.builtin.file', unifi_out ~ '/protected.yml') | from_yaml }}"
     unifi_desired:
       lists: "{{ lookup('ansible.builtin.file', unifi_out ~ '/traffic-matching-lists.yml') | from_yaml }}"
       zones: "{{ lookup('ansible.builtin.file', unifi_out ~ '/firewall/zones.yml') | from_yaml }}"
       policies: "{{ lookup('ansible.builtin.file', unifi_out ~ '/firewall/policies.yml') | from_yaml }}"
 
   tasks:
+    # Before any stage, against the whole plan, so nothing is half applied.
+    - name: Read UniFi for the lockout guard
+      ansible.builtin.include_tasks: tasks/unifi-read.yml
+
+    - name: Changes that touch a protected path
+      ansible.builtin.set_fact:
+        unifi_touched: "{{ unifi_desired | unifi_protected(unifi_state, unifi_protected_paths, unifi_prune | bool) }}"
+
+    - name: Warn about protected paths
+      ansible.builtin.debug:
+        msg: "{{ ['PROTECTED: a real run needs -e unifi_allow_protected=true for these'] + unifi_touched }}"
+      when: unifi_touched | length > 0
+
+    - name: Lockout guard
+      ansible.builtin.assert:
+        that: unifi_touched | length == 0 or unifi_allow_protected | bool
+        fail_msg: >-
+          Nothing was sent. These changes touch your own access: {{ unifi_touched | join('; ') }}.
+          Check them, then run again with -e unifi_allow_protected=true.
+        quiet: true
+      when: not ansible_check_mode
+
     - name: Each stage
       ansible.builtin.include_tasks: tasks/unifi-push-stage.yml
       loop: [lists, zones, policies, prune-policies, order, prune-zones, prune-lists]

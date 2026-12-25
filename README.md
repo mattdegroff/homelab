@@ -147,7 +147,9 @@ flowchart LR
    Merge only when the plan matches what the pull request says it does.
 4. **Apply.** From `main`, run the same playbook without `--check`. `unifi-push.yml` applies changes
    in stages (lists, zones, policies, then rule order) and reads UniFi again after each
-   one. It finishes by checking that UniFi matches the files.
+   one. It finishes by checking that UniFi matches the files. A lockout guard comes
+   first: if any change touches a path listed in `unifi/protected.yml` (the admin's own
+   access), nothing is sent without `-e unifi_allow_protected=true`.
 5. **Verify.** A second run should report no changes. Deletions are never automatic:
    `dns-records.yml` only lists records it doesn't manage, and `unifi-push.yml` reports
    firewall entries missing from the files until it's run with `-e unifi_prune=true`.
@@ -169,6 +171,7 @@ examples/
 │   └── host_vars/              # per-container settings
 └── unifi/                      # a made-up firewall export
     ├── traffic-matching-lists.yml
+    ├── protected.yml           # zone pairs the lockout guard protects
     └── firewall/
         ├── zones.yml
         └── policies.yml
@@ -181,7 +184,8 @@ password, so every playbook can be syntax-checked and linted without real values
 - an export of those responses gives back the files exactly;
 - unchanged files plan no changes;
 - edits, new entries, reordering and deletions each plan exactly the right API calls;
-- duplicate or unknown names are refused.
+- duplicate or unknown names are refused;
+- changes that touch a protected path are caught.
 
 To use this repo for your own lab, copy `examples/inventory/` to a private location,
 fill in your own values, encrypt `vault.yml` with `ansible-vault`, and point

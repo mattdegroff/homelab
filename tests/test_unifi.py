@@ -324,6 +324,71 @@ def test_unknown_reference_is_refused():
     raises(lambda: unifi.unifi_state(data, lists, orderings), "unrecognised reference")
 
 
+def protected(desired, state, **kw):
+    paths = yaml.safe_load((EXAMPLES / "protected.yml").read_text())
+    return unifi.unifi_protected(desired, state, paths, **kw)
+
+
+def test_guard_ignores_other_changes():
+    files = load()
+    state = state_for(files)
+    assert protected(files, state) == []
+    desired = copy.deepcopy(files)
+    desired["policies"][find(desired["policies"], BLOCK)]["loggingEnabled"] = False
+    next(x for x in desired["lists"] if x["name"] == "resolvers")["items"].pop()
+    assert len(plan(desired, state)["ops"]) == 2
+    assert protected(desired, state) == []
+
+
+def test_guard_catches_policies_on_a_protected_path():
+    files = load()
+    state = state_for(files)
+    # A new one, where there was none: access came from a built-in policy.
+    desired = copy.deepcopy(files)
+    new = copy.deepcopy(files["policies"][find(files["policies"], BLOCK)])
+    new["source"]["zone"] = "Internal"
+    desired["policies"].append(new)
+    hits = protected(desired, state)
+    assert any(h.startswith("create policy Internal -> Services") for h in hits), hits
+    # An edit, and a deletion (which only happens on prune).
+    desired = copy.deepcopy(files)
+    i = find(desired["policies"], "Allow VPN web")
+    desired["policies"][i]["enabled"] = False
+    assert protected(desired, state)[0].startswith("update policy Vpn -> Services")
+    del desired["policies"][i]
+    assert protected(desired, state) == []
+    hits = protected(desired, state, prune=True)
+    assert any(h.startswith("delete policy Vpn -> Services") for h in hits), hits
+
+
+def test_guard_catches_lists_and_zones_behind_a_protected_path():
+    files = load()
+    state = state_for(files)
+    desired = copy.deepcopy(files)
+    next(x for x in desired["lists"] if x["name"] == "web")["items"].pop()
+    assert protected(desired, state)[0].startswith("update list web (Vpn -> Services")
+    # Another zone taking the admin network, even if its own zone still lists it.
+    desired = copy.deepcopy(files)
+    next(z for z in desired["zones"] if z["name"] == "Workshop")["networks"].append(
+        "Default"
+    )
+    hits = protected(desired, state)
+    assert [h.split(" (")[0] for h in hits] == ["update zone Workshop"], hits
+    assert "Internal -> Services" in hits[0]
+
+
+def test_guard_refuses_a_broken_protected_file():
+    files = load()
+    state = state_for(files)
+    for paths, text in (
+        ([], "at least one"),
+        (None, "at least one"),
+        ([{"source": "Internal", "destination": "Services"}], "needs exactly"),
+        ([{"source": "Typo", "destination": "Services", "why": "x"}], "'Typo' is not"),
+    ):
+        raises(lambda p=paths: unifi.unifi_protected(files, state, p), text)
+
+
 def test_examples_have_every_kind_of_change_covered():
     # Guards the examples themselves: they need a fixed zone, a configurable
     # built-in zone, a zone of yours, and a policy after the built-in ones.
