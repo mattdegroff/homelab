@@ -301,6 +301,10 @@ def _changes(current, desired, ignore=()):
     return out
 
 
+def _about(policy):
+    return ("pair", policy["source"]["zone"], policy["destination"]["zone"])
+
+
 class _Plan:
     def __init__(self, desired, state, check):
         self.state = state
@@ -325,12 +329,14 @@ class _Plan:
                     _fail(f"{kind}: {keyf(e)} appears twice in the files")
                 seen.add(keyf(e))
 
-    def op(self, method, path, label, body=None, changes=()):
+    def op(self, method, path, label, about, body=None, changes=()):
+        """about: what it changes, for the guard: (kind, name) or ("pair", source, destination)."""
         self.ops.append(
             {
                 "method": method,
                 "path": path,
                 "label": label,
+                "about": list(about),
                 "body": body,
                 "changes": list(changes),
             }
@@ -376,12 +382,14 @@ class _Plan:
                     "POST",
                     "traffic-matching-lists",
                     f"create list {d['name']}",
+                    ("list", d["name"]),
                     body,
                     _changes({}, body),
                 )
             elif ch := _changes(c, d):
                 path = f"traffic-matching-lists/{self.state['ids']['lists'][d['name']]}"
-                self.op("PUT", path, f"update list {d['name']}", body, ch)
+                about = ("list", d["name"])
+                self.op("PUT", path, f"update list {d['name']}", about, body, ch)
 
     def stage_zones(self):
         current = {e["name"]: e for e in self.state["model"]["zones"]}
@@ -404,12 +412,20 @@ class _Plan:
             ]
             body = {"name": name, "networkIds": sorted(ids)}
             if c is None:
-                self.op("POST", "firewall/zones", f"create zone {name}", body, ch)
+                self.op(
+                    "POST",
+                    "firewall/zones",
+                    f"create zone {name}",
+                    ("zone", name),
+                    body,
+                    ch,
+                )
             elif ch:
                 self.op(
                     "PUT",
                     f"firewall/zones/{self.state['ids']['zones'][name]}",
                     f"update zone {name}",
+                    ("zone", name),
                     body,
                     ch,
                 )
@@ -431,12 +447,14 @@ class _Plan:
                     "POST",
                     "firewall/policies",
                     f"create policy {self._label(d)}",
+                    _about(d),
                     body,
                     ch,
                 )
             elif ch:
                 path = f"firewall/policies/{self.state['ids']['policies'][key]}"
-                self.op("PUT", path, f"update policy {self._label(d)}", body, ch)
+                label = f"update policy {self._label(d)}"
+                self.op("PUT", path, label, _about(d), body, ch)
 
     def _unmanaged_policies(self):
         wanted = {_pkey(d) for d in self.desired["policies"]}
@@ -449,7 +467,7 @@ class _Plan:
             )
             if prune:
                 path = f"firewall/policies/{self.state['ids']['policies'][_pkey(p)]}"
-                self.op("DELETE", path, f"delete policy {self._label(p)}")
+                self.op("DELETE", path, f"delete policy {self._label(p)}", _about(p))
 
     def stage_order(self):
         names = {i: json.loads(k)[2] for k, i in self.state["ids"]["policies"].items()}
@@ -479,6 +497,7 @@ class _Plan:
                     "PUT",
                     f"firewall/policies/ordering?{query}",
                     f"rule order {src} -> {dst}",
+                    ("pair", src, dst),
                     {"orderedFirewallPolicyIds": want},
                     ch,
                 )
@@ -501,6 +520,7 @@ class _Plan:
                         "DELETE",
                         f"firewall/zones/{self.state['ids']['zones'][name]}",
                         f"delete zone {name}",
+                        ("zone", name),
                     )
 
     def stage_prune_lists(self, prune):
@@ -512,7 +532,10 @@ class _Plan:
                 )
                 if prune:
                     self.op(
-                        "DELETE", f"traffic-matching-lists/{i}", f"delete list {name}"
+                        "DELETE",
+                        f"traffic-matching-lists/{i}",
+                        f"delete list {name}",
+                        ("list", name),
                     )
 
 
@@ -531,6 +554,66 @@ def unifi_plan(desired, state, stage, prune=False, check=False):
     return {"ops": plan.ops, "notes": plan.notes}
 
 
+def _lists_in(value):
+    """Names of the traffic matching lists a policy uses."""
+    if isinstance(value, list):
+        return {n for v in value for n in _lists_in(v)}
+    if not isinstance(value, dict):
+        return set()
+    own = {value["trafficMatchingList"]} if "trafficMatchingList" in value else set()
+    return own.union(*(_lists_in(v) for v in value.values()))
+
+
+def _members(zones):
+    return {
+        z["name"]: {(kind, n) for kind in ZONE_MEMBERS for n in z.get(kind) or []}
+        for z in zones
+    }
+
+
+def unifi_protected(desired, state, protected, prune=False):
+    """The planned changes that touch a protected path, as 'change (path: why)'.
+
+    protected: entries of source, destination (zones) and why. A path is touched by
+    any change to its policies or their order, to who is in either zone, or to a
+    list its policies use. Judges the whole push at once, so it can be stopped
+    before anything is sent.
+    """
+    if not isinstance(protected, list) or not protected:
+        _fail("protected.yml lists no paths; it needs at least one")
+    now, want = state["model"], {k: desired.get(k) or [] for k in ("zones", "policies")}
+    known = {z["name"] for z in now["zones"]}
+    for e in protected:
+        if not isinstance(e, dict) or set(e) != {"source", "destination", "why"}:
+            _fail(f"protected.yml: {e} needs exactly source, destination and why")
+        for zone in (e["source"], e["destination"]):
+            if zone not in known:
+                _fail(f"protected.yml: {zone!r} is not one of UniFi's zones")
+
+    before, after = _members(now["zones"]), _members(want["zones"])
+    out = []
+    for op in unifi_plan(desired, state, "all", prune, check=True)["ops"]:
+        kind, name = op["about"][0], op["about"][1]
+        for e in protected:
+            path = (e["source"], e["destination"])
+            if kind == "pair":
+                hit = tuple(op["about"][1:]) == path
+            elif kind == "zone":
+                # Also another zone taking (or giving) one of this path's networks.
+                moved = before.get(name, set()) ^ after.get(name, set())
+                hit = name in path or any(
+                    moved & (before.get(z, set()) | after.get(z, set())) for z in path
+                )
+            else:
+                hit = any(
+                    _about(p)[1:] == path and name in _lists_in(p)
+                    for p in now["policies"] + want["policies"]
+                )
+            if hit:
+                out.append(f"{op['label']} ({path[0]} -> {path[1]}: {e['why']})")
+    return out
+
+
 class FilterModule:
     def filters(self):
         return {
@@ -540,5 +623,6 @@ class FilterModule:
             "unifi_pages": unifi_pages,
             "unifi_pairs": unifi_pairs,
             "unifi_plan": unifi_plan,
+            "unifi_protected": unifi_protected,
             "unifi_state": unifi_state,
         }

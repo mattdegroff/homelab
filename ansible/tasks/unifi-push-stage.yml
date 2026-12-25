@@ -1,11 +1,11 @@
 ---
 # One stage of unifi-push.yml (unifi_stage): read UniFi if needed, plan, show, apply.
 
-# Read before the first stage, and again after any stage that changed something
-# (never needed in --check, where nothing changes). An include, not an import:
+# unifi-push.yml reads UniFi before the first stage; read again after any stage
+# that changed something (never in --check, where nothing changes). An include, not an import:
 # skipped imported tasks would still overwrite their registered results.
 - name: Read UniFi before {{ unifi_stage }}
-  when: unifi_step is not defined or (not ansible_check_mode and unifi_step.ops | length > 0)
+  when: not ansible_check_mode and unifi_step is defined and unifi_step.ops | length > 0
   ansible.builtin.include_tasks: unifi-read.yml
 
 - name: Plan {{ unifi_stage }}

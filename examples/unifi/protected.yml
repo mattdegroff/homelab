@@ -1,0 +1,9 @@
+# Zone pairs your own access depends on. unifi-push.yml won't change their policies,
+# the networks in either zone, or the lists they use without unifi_allow_protected=true.
+---
+- source: Internal
+  destination: Services
+  why: the admin machine reaches the servers this way
+- source: Vpn
+  destination: Services
+  why: the way in from outside
