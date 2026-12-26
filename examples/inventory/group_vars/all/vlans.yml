@@ -1,0 +1,7 @@
+---
+# Every VLAN, once. Everything else refers to them by name.
+vlans:
+  servers: { id: 20 }
+  cluster: { id: 5 }
+  trusted: { id: 214 }
+  shared: { id: 216 }

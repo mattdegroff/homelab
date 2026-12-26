@@ -1,0 +1,9 @@
+---
+# Three NICs: one for the cluster, two load balanced for the rest.
+pve_node: pve02
+pve_nics: [eno1, enp2s0, enp3s0]
+pve_cluster_nic: eno1
+pve_vlans: [servers, cluster, trusted, shared]
+pve_addresses:
+  servers: 10.20.2.4/28
+  cluster: 10.20.5.3/29
