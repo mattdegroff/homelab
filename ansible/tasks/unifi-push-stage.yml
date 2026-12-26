@@ -10,12 +10,16 @@
 
 - name: Plan {{ unifi_stage }}
   ansible.builtin.set_fact:
-    unifi_step: "{{ unifi_desired | unifi_plan(unifi_state, unifi_stage, unifi_prune | bool, ansible_check_mode) }}"
+    unifi_step: >-
+      {{ unifi_desired |
+      unifi_plan(unifi_state, unifi_stage, unifi_prune | bool, ansible_check_mode, unifi_flows_every_policy | default(false) | bool) }}
 
+# Flows is one line in the notes instead: it can be hundreds of the same change.
 - name: Changes in {{ unifi_stage }}
   ansible.builtin.debug:
     msg: "{{ item.changes if item.changes else item.method }}"
   loop: "{{ unifi_step.ops }}"
+  when: unifi_stage != 'flows'
   loop_control:
     label: "{{ item.label }}"
 
@@ -24,6 +28,9 @@
     msg: "{{ unifi_step.notes }}"
   when: unifi_step.notes | length > 0
 
+# UniFi can answer 503 for a while during a long run. Wait and retry then, but never
+# repeat a POST: it could create the same thing twice. Stop at the first change that
+# still isn't accepted.
 - name: Apply {{ unifi_stage }}
   ansible.builtin.uri:
     url: "{{ unifi_api }}/sites/{{ unifi_site_id }}/{{ item.path }}"
@@ -36,7 +43,13 @@
   loop: "{{ unifi_step.ops }}"
   loop_control:
     label: "{{ item.label }}"
+    break_when: unifi_applied is not skipped and unifi_applied.status | default(0) not in [200, 201]
   register: unifi_applied
+  until: >-
+    unifi_applied.status | default(0) != 503 or item.method == 'POST'
+    or unifi_applied.attempts | default(1) >= unifi_retries | int
+  retries: "{{ unifi_retries }}"
+  delay: "{{ unifi_retry_delay }}"
   when: not ansible_check_mode
   changed_when: true
   failed_when: false
@@ -45,10 +58,10 @@
 # Loops over indexes so a failure shows UniFi's message, not the request.
 - name: Every change was accepted in {{ unifi_stage }}
   ansible.builtin.assert:
-    that: r.status in [200, 201]
+    that: r.status | default(0) in [200, 201]
     fail_msg: >-
-      {{ r.item.label }}: HTTP {{ r.status }}{{ ': ' ~ r.json.message if r.json.message is defined else '' }}.
-      Stages before this one were applied; fix the file (or UniFi) and run again.
+      {{ r.item.label }}: HTTP {{ r.status | default('none') }}{{ ': ' ~ r.json.message if r.json.message is defined else '' }}.
+      Everything before this change was applied, nothing after it was sent; fix the file (or UniFi) and run again.
     quiet: true
   vars:
     r: "{{ unifi_applied.results[item] }}"

@@ -389,6 +389,32 @@ def test_guard_refuses_a_broken_protected_file():
         raises(lambda p=paths: unifi.unifi_protected(files, state, p), text)
 
 
+def test_every_policy_reports_flows():
+    files = load()  # these all report flows, and two have syslog off
+    data, lists, orders = fake_api(files)
+    built_in = data["firewall/policies"][-1]
+    # UniFi never reports flows for this one, so it isn't asked to.
+    returns = dict(built_in, id=new_id(), name="Allow Return Traffic")
+    derived = dict(built_in, id=new_id(), metadata={"origin": unifi.DERIVED})
+    data["firewall/policies"] += [returns, derived]
+    state = unifi.unifi_state(data, lists, orders)
+    assert plan(files, state)["ops"] == []  # off unless asked for
+    result = plan(files, state, flows=True)
+    assert [(o["method"], o["path"], o["body"]) for o in result["ops"]] == [
+        ("PATCH", f"firewall/policies/{p['id']}", {"reportFlowEnabled": True})
+        for p in (built_in, derived)
+    ]
+    assert result["notes"] == [
+        "flows: off -> on for 1 built-in policies",
+        "flows: off -> on for 1 derived policies",
+    ]
+    built_in["reportFlowEnabled"] = derived["reportFlowEnabled"] = True
+    state = unifi.unifi_state(data, lists, orders)
+    assert plan(files, state, flows=True) == {"ops": [], "notes": []}
+    files["policies"][find(files["policies"], BLOCK)]["reportFlowEnabled"] = False
+    raises(lambda: plan(files, state, flows=True), BLOCK)
+
+
 def test_examples_have_every_kind_of_change_covered():
     # Guards the examples themselves: they need a fixed zone, a configurable
     # built-in zone, a zone of yours, and a policy after the built-in ones.

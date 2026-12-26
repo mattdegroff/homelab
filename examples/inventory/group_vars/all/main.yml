@@ -8,3 +8,4 @@ admin_from: "10.20.14.0/28,10.20.3.24/29"
 # UniFi gateway (unifi-export.yml). Site is the API's internalReference.
 unifi_host: "udm.{{ dns_zone }}"
 unifi_site: default
+unifi_flows_every_policy: false

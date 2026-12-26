@@ -18,17 +18,22 @@
 # on. If any planned change touches one, --check warns and a real run stops before
 # sending anything. It doesn't judge whether the change is safe: read it, then allow it.
 #
+# unifi_flows_every_policy: true (in group_vars) makes sure every policy's traffic
+# shows in Insights > Flows: it turns that on for the built-in and derived ones, and
+# refuses files where one of yours has it off. UniFi never reports flows for a few
+# built-in ones (return traffic, mDNS, IPv6 neighbor discovery). Syslog is left alone.
+#
 # --diff adds nothing here: every change is always listed field by field.
 #
 # Matching is by name: lists and zones by name, policies by source zone,
 # destination zone and name. Renaming one in a file therefore creates a new one,
 # and the old one is reported until it's deleted (unifi_prune) or put back.
-# UniFi's built-in and derived policies, and the built-in zones it won't let anyone
+# What UniFi's built-in and derived policies match or do, and the built-in zones it won't let anyone
 # change (External, Gateway), are never touched.
 #
 # Stages run in order, reading UniFi again after any stage that changed it, so
 # later ones see the IDs earlier ones created: lists, zones, policies, deleting
-# policies, rule order, deleting zones, deleting lists. A final read checks that
+# policies, rule order, deleting zones, deleting lists, flows. A final read checks that
 # UniFi now matches the files. Planning is in filter_plugins/unifi.py.
 
 - name: Push firewall settings to UniFi
@@ -75,7 +80,7 @@
 
     - name: Each stage
       ansible.builtin.include_tasks: tasks/unifi-push-stage.yml
-      loop: [lists, zones, policies, prune-policies, order, prune-zones, prune-lists]
+      loop: [lists, zones, policies, prune-policies, order, prune-zones, prune-lists, flows]
       loop_control:
         loop_var: unifi_stage
 
@@ -92,4 +97,4 @@
             fail_msg: "UniFi still differs from the files: {{ unifi_left.ops | map(attribute='label') | join('; ') }}"
             quiet: true
           vars:
-            unifi_left: "{{ unifi_desired | unifi_plan(unifi_state, 'all', unifi_prune | bool) }}"
+            unifi_left: "{{ unifi_desired | unifi_plan(unifi_state, 'all', unifi_prune | bool, false, unifi_flows_every_policy | default(false) | bool) }}"
