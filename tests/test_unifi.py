@@ -415,6 +415,30 @@ def test_every_policy_reports_flows():
     raises(lambda: plan(files, state, flows=True), BLOCK)
 
 
+def test_order_inside_a_field_is_not_a_change():
+    files = load()
+    ips = {
+        "type": "IP_ADDRESS",
+        "ipAddressFilter": {
+            "type": "IP_ADDRESSES",
+            "matchOpposite": False,
+            "items": [
+                {"type": "IP_ADDRESS", "value": "192.0.2.11"},
+                {"type": "IP_ADDRESS", "value": "192.0.2.12"},
+            ],
+        },
+    }
+    policy = files["policies"][find(files["policies"], BLOCK)]
+    policy["source"]["trafficFilter"] = ips
+    state = state_for(files)
+    ips["ipAddressFilter"]["items"].reverse()
+    assert plan(files, state) == {"ops": [], "notes": []}
+    ips["ipAddressFilter"]["items"][0]["value"] = "192.0.2.13"
+    assert [o["method"] for o in plan(files, state)["ops"]] == ["PUT"]
+    del ips["ipAddressFilter"]["items"][0]
+    assert [o["method"] for o in plan(files, state)["ops"]] == ["PUT"]
+
+
 def test_examples_have_every_kind_of_change_covered():
     # Guards the examples themselves: they need a fixed zone, a configurable
     # built-in zone, a zone of yours, and a policy after the built-in ones.
