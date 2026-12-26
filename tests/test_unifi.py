@@ -389,6 +389,29 @@ def test_guard_refuses_a_broken_protected_file():
         raises(lambda p=paths: unifi.unifi_protected(files, state, p), text)
 
 
+def test_every_policy_logs():
+    files = load()
+    for p in files["policies"]:
+        p["loggingEnabled"] = True
+    data, lists, orders = fake_api(files)
+    built_in = data["firewall/policies"][-1]
+    derived = dict(built_in, id=new_id(), metadata={"origin": unifi.DERIVED})
+    data["firewall/policies"].append(derived)
+    state = unifi.unifi_state(data, lists, orders)
+    assert plan(files, state)["ops"] == []  # off unless asked for
+    result = plan(files, state, log_all=True)
+    assert [(o["method"], o["path"], o["body"]) for o in result["ops"]] == [
+        ("PATCH", f"firewall/policies/{p['id']}", {"loggingEnabled": True})
+        for p in (built_in, derived)
+    ]
+    assert len(result["notes"]) == 2
+    built_in["loggingEnabled"] = derived["loggingEnabled"] = True
+    state = unifi.unifi_state(data, lists, orders)
+    assert plan(files, state, log_all=True) == {"ops": [], "notes": []}
+    files["policies"][find(files["policies"], BLOCK)]["loggingEnabled"] = False
+    raises(lambda: plan(files, state, log_all=True), BLOCK)
+
+
 def test_examples_have_every_kind_of_change_covered():
     # Guards the examples themselves: they need a fixed zone, a configurable
     # built-in zone, a zone of yours, and a policy after the built-in ones.
