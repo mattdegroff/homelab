@@ -105,7 +105,14 @@
             argv: [mv, "{{ unifi_backup_dest }}/.partial", "{{ unifi_backup_dest }}/{{ unifi_backup_name }}"]
           changed_when: true
 
+    # In --check the folder may not exist yet, and find warns about that.
+    - name: Does the backup folder exist
+      ansible.builtin.stat:
+        path: "{{ unifi_backup_dest }}"
+      register: unifi_backup_folder
+
     - name: Backups kept here
+      when: unifi_backup_folder.stat.exists
       ansible.builtin.find:
         paths: "{{ unifi_backup_dest }}"
         patterns: "{{ unifi_backup_pattern }}"
@@ -118,7 +125,7 @@
         state: absent
       loop: "{{ (unifi_backup_paths | map('regex_search', '[0-9]{13}(?=\\.unf$)') | zip(unifi_backup_paths) | sort)[: -(unifi_backup_keep | int)] }}"
       vars:
-        unifi_backup_paths: "{{ unifi_backup_local.files | map(attribute='path') | list }}"
+        unifi_backup_paths: "{{ unifi_backup_local.files | default([]) | map(attribute='path') | list }}"
 
     # Last, so an old backup is still copied before this fails.
     - name: The newest backup is recent
