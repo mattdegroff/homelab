@@ -18,3 +18,7 @@ unifi_endpoints:
   - vpn/servers
   - vpn/site-to-site-tunnels
   - wans
+
+# unifi-push.yml waits out a busy UniFi (HTTP 503): up to 12 tries, 15 seconds apart.
+unifi_retries: 12
+unifi_retry_delay: 15
