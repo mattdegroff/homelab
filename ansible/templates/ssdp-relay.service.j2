@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Relay SSDP searches from {{ ssdp_relay_listen }} to {{ ssdp_relay_send }}
+Requires=nftables.service
+After=network.target nftables.service
+
+[Service]
+ExecStartPre=+/usr/sbin/ip link set {{ ssdp_relay_listen }} up
+ExecStartPre=+/usr/sbin/ip link set {{ ssdp_relay_send }} up
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ssdp-relay.py --listen {{ ssdp_relay_listen }} --send {{ ssdp_relay_send }} {{ ssdp_relay_networks | join(' ') }}
+Restart=always
+RestartSec=5
+DynamicUser=true
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_PACKET AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
