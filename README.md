@@ -91,7 +91,7 @@ from the admin machine.
 | `ansible/acme.yml` | Wildcard certificate via acme.sh and Cloudflare DNS; delivers it to services with a restricted account |
 | `ansible/unifi-export.yml` | Read-only export of the UniFi firewall (zones, policies, address and port lists) to sorted YAML |
 | `ansible/unifi-push.yml` | Pushes those files back to UniFi: lists, zones, policies and rule order; deletes only with `-e unifi_prune=true` |
-| `ansible/unifi-backup.yml` | Copies the gateway's newest automatic UniFi Network backup to the admin machine over SSH, verifies it and keeps the last 10 |
+| `ansible/unifi-backup.yml` | Copies the gateway's newest automatic UniFi console backup to the admin machine over SSH, verifies it and keeps the last 10 |
 
 Host names follow `<role><two digits>` (`dns01`, `acme01`). The same name is used for
 the Proxmox host, the inventory and the DNS record.

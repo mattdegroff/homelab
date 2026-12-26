@@ -17,3 +17,4 @@ id_*
 __pycache__/
 # UniFi backups: full of secrets
 *.unf
+*.unifi
