@@ -12,14 +12,14 @@
   ansible.builtin.set_fact:
     unifi_step: >-
       {{ unifi_desired |
-      unifi_plan(unifi_state, unifi_stage, unifi_prune | bool, ansible_check_mode, unifi_log_every_policy | default(false) | bool) }}
+      unifi_plan(unifi_state, unifi_stage, unifi_prune | bool, ansible_check_mode, unifi_flows_every_policy | default(false) | bool) }}
 
-# Logging is one line in the notes instead: it can be hundreds of the same change.
+# Flows is one line in the notes instead: it can be hundreds of the same change.
 - name: Changes in {{ unifi_stage }}
   ansible.builtin.debug:
     msg: "{{ item.changes if item.changes else item.method }}"
   loop: "{{ unifi_step.ops }}"
-  when: unifi_stage != 'logging'
+  when: unifi_stage != 'flows'
   loop_control:
     label: "{{ item.label }}"
 

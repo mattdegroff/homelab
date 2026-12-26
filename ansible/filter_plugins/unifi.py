@@ -54,8 +54,19 @@ STAGES = [
     "order",
     "prune-zones",
     "prune-lists",
-    "logging",
+    "flows",
 ]
+
+# Whether a policy's traffic shows in Insights > Flows. (loggingEnabled is syslog.)
+FLOWS = "reportFlowEnabled"
+# Built-in policies UniFi never reports flows for, whatever they're set to.
+NO_FLOWS = {
+    "Allow Return Traffic",
+    "Allow mDNS",
+    "Allow Neighbor Advertisements",
+    "Allow Neighbor Solicitations",
+    "Allow Router Advertisements",
+}
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -272,14 +283,15 @@ def unifi_state(data, lists, orderings):
         },
         "zoneMeta": {z["name"]: z.get("metadata", {}) for z in zones},
         "orderings": orders,
-        # Policies UniFi made: only their logging can be changed.
+        # Policies UniFi made: only their flow reporting is ever changed.
         "unifiPolicies": [
             {
                 "id": p["id"],
                 "label": f"{refs['zones'][p['source']['zoneId']]} -> "
                 f"{refs['zones'][p['destination']['zoneId']]}: {p['name']}",
                 "origin": p["metadata"]["origin"],
-                "loggingEnabled": p.get("loggingEnabled", False),
+                "name": p["name"],
+                FLOWS: p.get(FLOWS, False),
             }
             for p in data["firewall/policies"]
             if p["metadata"]["origin"] != USER
@@ -318,11 +330,15 @@ def _about(policy):
     return ("pair", policy["source"]["zone"], policy["destination"]["zone"])
 
 
+def _no_flows(policy):
+    return policy["origin"] == SYSTEM and policy["name"] in NO_FLOWS
+
+
 class _Plan:
-    def __init__(self, desired, state, check, log_all=False):
+    def __init__(self, desired, state, check, flows=False):
         self.state = state
         self.check = check
-        self.log_all = log_all
+        self.flows = flows
         self.desired = {k: desired.get(k) or [] for k in ("zones", "policies", "lists")}
         self.ops, self.notes = [], []
         self.ids = {
@@ -342,15 +358,11 @@ class _Plan:
                 if keyf(e) in seen:
                     _fail(f"{kind}: {keyf(e)} appears twice in the files")
                 seen.add(keyf(e))
-        quiet = [
-            self._label(p)
-            for p in self.desired["policies"]
-            if not p.get("loggingEnabled")
-        ]
-        if self.log_all and quiet:
+        quiet = [self._label(p) for p in self.desired["policies"] if not p.get(FLOWS)]
+        if self.flows and quiet:
             _fail(
-                "every policy must log (unifi_log_every_policy), but these have "
-                f"loggingEnabled off in policies.yml: {'; '.join(quiet)}"
+                "every policy must report flows (unifi_flows_every_policy), but these have "
+                f"{FLOWS} off in policies.yml: {'; '.join(quiet)}"
             )
 
     def op(self, method, path, label, about, body=None, changes=()):
@@ -562,32 +574,34 @@ class _Plan:
                         ("list", name),
                     )
 
-    def stage_logging(self):
-        """Syslog on for the policies UniFi made. This call can't change what they match."""
-        if not self.log_all:
+    def stage_flows(self):
+        """Flows on for the policies UniFi made. This call can't change what they match."""
+        if not self.flows:
             return
-        off = [p for p in self.state["unifiPolicies"] if not p["loggingEnabled"]]
+        off = [
+            p for p in self.state["unifiPolicies"] if not p[FLOWS] and not _no_flows(p)
+        ]
         for p in off:
             self.op(
                 "PATCH",
                 f"firewall/policies/{p['id']}",
-                f"log {p['label']}",
-                ("logging", p["label"]),
-                {"loggingEnabled": True},
-                ["loggingEnabled: false -> true"],
+                f"report flows {p['label']}",
+                ("flows", p["label"]),
+                {FLOWS: True},
+                [f"{FLOWS}: false -> true"],
             )
         for origin, what in ((SYSTEM, "built-in"), (DERIVED, "derived")):
             if n := sum(p["origin"] == origin for p in off):
-                self.notes.append(f"syslog: off -> on for {n} {what} policies")
+                self.notes.append(f"flows: off -> on for {n} {what} policies")
 
 
-def unifi_plan(desired, state, stage, prune=False, check=False, log_all=False):
+def unifi_plan(desired, state, stage, prune=False, check=False, flows=False):
     """The API calls for one stage ('all' for every stage), plus notes.
 
     desired: the files' zones, policies and lists. Each op is method, path (under
     the site), label, body and changes; nothing here talks to UniFi.
     """
-    plan = _Plan(desired, state, check, log_all)
+    plan = _Plan(desired, state, check, flows)
     for s in STAGES if stage == "all" else [stage]:
         if s not in STAGES:
             _fail(f"unknown stage {s!r}")

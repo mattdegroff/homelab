@@ -17,7 +17,7 @@ secrets in this repo, its commits or its PRs.
 - Every container runs Debian 13 (`ct_template`). `ct-create.yml` builds a container from its inventory entry and `host_vars/<name>.yml`, then runs `ct-harden.yml`, which hardens it.
 - `dns-records.yml` creates A, PTR and CNAME records in Technitium from the inventory and `group_vars/all/dns.yml`. It never deletes anything; it lists records it doesn't manage.
 - `unifi-export.yml` is read-only toward UniFi and writes `unifi/` next to the inventory (the private repo).
-- `unifi-push.yml` pushes `unifi/` back with the write key. It never changes UniFi's built-in or derived policies, except to turn on their syslog when `unifi_log_every_policy` is set, and deletes only with `-e unifi_prune=true`. Changes touching a path in `unifi/protected.yml` (the lockout guard) need `-e unifi_allow_protected=true`; never pass it unless the user asked for that change. `examples/unifi/` shows the format; `tests/` tests the planning against it.
+- `unifi-push.yml` pushes `unifi/` back with the write key. It never changes UniFi's built-in or derived policies, except to turn on their flow reporting when `unifi_flows_every_policy` is set, and deletes only with `-e unifi_prune=true`. Changes touching a path in `unifi/protected.yml` (the lockout guard) need `-e unifi_allow_protected=true`; never pass it unless the user asked for that change. `examples/unifi/` shows the format; `tests/` tests the planning against it.
 - `unifi-backup.yml` copies the newest full console backup (`.unifi`) to `~/homelab-backups/unifi` over SSH, read-only toward UniFi. Backups are secrets: never commit them.
 
 ## Secrets
