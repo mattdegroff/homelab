@@ -313,13 +313,21 @@ def _flat(value, path=""):
     return {path: value}
 
 
+def _same(a, b):
+    """Equal, whatever order lists are in: UniFi can return IPs, ports and names in a
+    different order than they were sent. (Rule order isn't a field; stage_order has it.)"""
+    if isinstance(a, list) and isinstance(b, list):
+        a, b = (sorted(json.dumps(v, sort_keys=True) for v in x) for x in (a, b))
+    return a == b
+
+
 def _changes(current, desired, ignore=()):
     """What differs, field by field, as 'field: old -> new'."""
     cur = {k: v for k, v in _flat(current).items() if k.split(".")[0] not in ignore}
     want = {k: v for k, v in _flat(desired).items() if k.split(".")[0] not in ignore}
     out = []
     for k in sorted(set(cur) | set(want)):
-        if cur.get(k, "(none)") != want.get(k, "(none)"):
+        if not _same(cur.get(k, "(none)"), want.get(k, "(none)")):
             out.append(
                 f"{k}: {json.dumps(cur.get(k, '(none)'))} -> {json.dumps(want.get(k, '(none)'))}"
             )
