@@ -15,3 +15,6 @@ id_*
 .DS_Store
 .ci-vault-pass
 __pycache__/
+# UniFi backups: full of secrets
+*.unf
+*.unifi

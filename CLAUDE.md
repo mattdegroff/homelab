@@ -18,6 +18,7 @@ secrets in this repo, its commits or its PRs.
 - `dns-records.yml` creates A, PTR and CNAME records in Technitium from the inventory and `group_vars/all/dns.yml`. It never deletes anything; it lists records it doesn't manage.
 - `unifi-export.yml` is read-only toward UniFi and writes `unifi/` next to the inventory (the private repo).
 - `unifi-push.yml` pushes `unifi/` back with the write key. It never touches UniFi's built-in or derived policies, and deletes only with `-e unifi_prune=true`. Changes touching a path in `unifi/protected.yml` (the lockout guard) need `-e unifi_allow_protected=true`; never pass it unless the user asked for that change. `examples/unifi/` shows the format; `tests/` tests the planning against it.
+- `unifi-backup.yml` copies the newest full console backup (`.unifi`) to `~/homelab-backups/unifi` over SSH, read-only toward UniFi. Backups are secrets: never commit them.
 
 ## Secrets
 - Secrets live in the private repo's `inventory/group_vars/all/vault.yml`. `ansible/vault-pass.sh` gets the vault password from Bitwarden (`export BW_SESSION=$(bw unlock --raw)` first).

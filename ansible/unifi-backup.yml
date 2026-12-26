@@ -1,0 +1,147 @@
+---
+# Copy the newest automatic UniFi console backup (.unifi) from the gateway to this
+# machine. Only reads from the gateway.
+#
+#   ansible-playbook unifi-backup.yml --check    show which backup it would copy
+#   ansible-playbook unifi-backup.yml            copy it
+#
+# Uses SSH because UniFi's official API can't fetch backups. Needs, once:
+#   - SSH turned on in the console's settings, and your public key on the gateway:
+#       ssh-copy-id -f -i files/keys/mac.pub root@<gateway>
+#   - automatic backups turned on in the console's settings
+#
+# These are full console backups: UniFi OS and its applications, Network included.
+# Treat them as secrets, and keep them out of git.
+
+- name: Back up the UniFi console
+  hosts: localhost
+  gather_facts: false
+  vars:
+    unifi_backup_source: /data/unifi-core/local-backups
+    unifi_backup_dest: "{{ lookup('ansible.builtin.env', 'HOME') }}/homelab-backups/unifi"
+    unifi_backup_keep: 10
+    # Older than this means automatic backups have probably stopped. Set it just
+    # above the schedule: 8 for weekly.
+    unifi_backup_max_age_days: 8
+    # As UniFi writes them: <epoch ms>/unifi_os_backup_<epoch ms>_<uuid>.unifi
+    unifi_backup_pattern: 'unifi_os_backup_[0-9]{13}_[0-9a-f-]{36}\.unifi$'
+    # One shared connection for all the steps, so an SSH agent that asks before
+    # each use of the key (Bitwarden) asks once.
+    unifi_backup_ssh:
+      - ssh
+      - -oBatchMode=yes
+      - -oStrictHostKeyChecking=accept-new
+      - -oConnectTimeout=10
+      - -oControlMaster=auto
+      - -oControlPersist=60
+      - -oControlPath=~/.ssh/unifi-backup-%C
+      - "root@{{ unifi_host }}"
+
+  tasks:
+    # If this waits, look for Bitwarden's prompt to approve the key.
+    - name: List the backups on the gateway
+      ansible.builtin.command:
+        argv: "{{ unifi_backup_ssh + ['find ' ~ unifi_backup_source ~ ' -name \"*.unifi\"'] }}"
+      register: unifi_backup_list
+      changed_when: false
+      check_mode: false
+
+    - name: There is at least one backup
+      ansible.builtin.assert:
+        that: unifi_backup_list.stdout_lines | select('search', '/[0-9]{13}/' ~ unifi_backup_pattern) | length > 0
+        fail_msg: "No backups in {{ unifi_backup_source }}; are automatic backups on in the console's settings?"
+        quiet: true
+
+    - name: Pick the newest
+      ansible.builtin.set_fact:
+        unifi_backup_path: "{{ (unifi_backup_times | dictsort | last)[1] }}"
+        unifi_backup_name: "{{ (unifi_backup_times | dictsort | last)[1] | basename }}"
+        unifi_backup_age_days: "{{ ((now().timestamp() - (unifi_backup_times | dictsort | last)[0] | int / 1000) / 86400) | round(1) }}"
+      vars:
+        unifi_backup_found: "{{ unifi_backup_list.stdout_lines | select('search', '/[0-9]{13}/' ~ unifi_backup_pattern) | list }}"
+        unifi_backup_times: "{{ dict(unifi_backup_found | map('regex_search', '[0-9]{13}(?=_)') | zip(unifi_backup_found)) }}"
+
+    - name: Newest backup
+      ansible.builtin.debug:
+        msg: "{{ unifi_backup_name }}, {{ unifi_backup_age_days }} days old"
+
+    - name: Its checksum on the gateway
+      ansible.builtin.command:
+        argv: "{{ unifi_backup_ssh + ['sha256sum ' ~ unifi_backup_path] }}"
+      register: unifi_backup_sum
+      changed_when: false
+      check_mode: false
+
+    - name: Backup folder, readable only by you
+      ansible.builtin.file:
+        path: "{{ unifi_backup_dest }}"
+        state: directory
+        mode: "0700"
+
+    - name: Is it already here
+      ansible.builtin.stat:
+        path: "{{ unifi_backup_dest }}/{{ unifi_backup_name }}"
+        checksum_algorithm: sha256
+      register: unifi_backup_have
+
+    - name: Copy it if it's missing or different
+      when: unifi_backup_have.stat.checksum | default('') != unifi_backup_sum.stdout.split()[0]
+      block:
+        # Under a temporary name, so a broken download never looks like a backup.
+        - name: Download
+          ansible.builtin.shell:
+            cmd: >-
+              umask 077 &&
+              {{ (unifi_backup_ssh + ['cat ' ~ unifi_backup_path]) | map('quote') | join(' ') }}
+              > {{ (unifi_backup_dest ~ '/.partial') | quote }}
+          changed_when: true
+
+        - name: Checksum of the download
+          ansible.builtin.stat:
+            path: "{{ unifi_backup_dest }}/.partial"
+            checksum_algorithm: sha256
+          register: unifi_backup_got
+          when: not ansible_check_mode
+
+        - name: The download matches the gateway's copy
+          ansible.builtin.assert:
+            that: unifi_backup_got.stat.checksum == unifi_backup_sum.stdout.split()[0]
+            fail_msg: The download doesn't match the file on the gateway; run again.
+            quiet: true
+          when: not ansible_check_mode
+
+        - name: Give it its real name
+          ansible.builtin.command:
+            argv: [mv, "{{ unifi_backup_dest }}/.partial", "{{ unifi_backup_dest }}/{{ unifi_backup_name }}"]
+          changed_when: true
+
+    # In --check the folder may not exist yet, and find warns about that.
+    - name: Does the backup folder exist
+      ansible.builtin.stat:
+        path: "{{ unifi_backup_dest }}"
+      register: unifi_backup_folder
+
+    - name: Backups kept here
+      when: unifi_backup_folder.stat.exists
+      ansible.builtin.find:
+        paths: "{{ unifi_backup_dest }}"
+        patterns: "{{ unifi_backup_pattern }}"
+        use_regex: true
+      register: unifi_backup_local
+
+    - name: Remove all but the newest {{ unifi_backup_keep }}
+      ansible.builtin.file:
+        path: "{{ item[1] }}"
+        state: absent
+      loop: "{{ (unifi_backup_paths | map('regex_search', '[0-9]{13}(?=_)') | zip(unifi_backup_paths) | sort)[: -(unifi_backup_keep | int)] }}"
+      vars:
+        unifi_backup_paths: "{{ unifi_backup_local.files | default([]) | map(attribute='path') | list }}"
+
+    # Last, so an old backup is still copied before this fails.
+    - name: The newest backup is recent
+      ansible.builtin.assert:
+        that: unifi_backup_age_days | float <= unifi_backup_max_age_days | float
+        fail_msg: >-
+          Copied, but the gateway's newest backup is {{ unifi_backup_age_days }} days old
+          (limit {{ unifi_backup_max_age_days }}). Check automatic backups in the console's settings.
+        quiet: true
