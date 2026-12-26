@@ -26,9 +26,20 @@
     unifi_backup_max_age_days: 35
     # Names as UniFi writes them: autobackup_<version>_<date>_<time>_<epoch ms>.unf
     unifi_backup_pattern: '^autobackup_[0-9.]+_[0-9]{8}_[0-9]{4}_[0-9]{13}\.unf$'
-    unifi_backup_ssh: [ssh, -o, BatchMode=yes, -o, StrictHostKeyChecking=accept-new, -o, ConnectTimeout=10, "root@{{ unifi_host }}"]
+# One shared connection for all the steps, so an SSH agent that asks before
+    # each use of the key (Bitwarden) asks once.
+    unifi_backup_ssh:
+      - ssh
+      - -oBatchMode=yes
+      - -oStrictHostKeyChecking=accept-new
+      - -oConnectTimeout=10
+      - -oControlMaster=auto
+      - -oControlPersist=60
+      - -oControlPath=~/.ssh/unifi-backup-%C
+      - "root@{{ unifi_host }}"
 
   tasks:
+    # If this waits, look for Bitwarden's prompt to approve the key.
     - name: List the backups on the gateway
       ansible.builtin.command:
         argv: "{{ unifi_backup_ssh + ['ls -1 ' ~ unifi_backup_source] }}"
