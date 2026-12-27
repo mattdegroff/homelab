@@ -1,0 +1,17 @@
+---
+# The collections in ansible/requirements.yml, straight from GitHub, so CI doesn't
+# need Ansible Galaxy to be up. Exact versions: git can't take a range. Keep them
+# inside the ranges in ansible/requirements.yml.
+collections:
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: 2.2.2
+  - name: https://github.com/ansible-collections/community.crypto.git
+    type: git
+    version: 3.7.0
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: 14.1.0
+  - name: https://github.com/ansible-collections/community.proxmox.git
+    type: git
+    version: 2.1.0
