@@ -1,9 +1,11 @@
-# Relay SSDP searches from one network to another, so an app (the Roku remote, say)
-# can find a device on a network it isn't on.
+# Pass SSDP searches from one network on to devices on another, so an app (the Roku
+# remote, say) can find a device on a network it isn't on.
 #   ansible-playbook ssdp-relay.yml -l ssdp-relay01
-# Build the container first with ct-create.yml. Its ct_extra_vlans connect it to both
-# networks, without an IP address on either. Searches go one way only; the device's
-# answer goes through the gateway, so the firewall has to allow it.
+# Build the container first with ct-create.yml. Its ct_extra_vlans connects it to the
+# apps' network, without an IP address there. It asks the devices, and answers the apps,
+# from its own address through the gateway, so the firewall has to allow both:
+#   relay -> devices, UDP port 1900, with return traffic
+#   relay, UDP source port 1900 -> apps
 # To watch it work: journalctl -fu ssdp-relay
 
 - name: SSDP relay
@@ -11,14 +13,12 @@
   become: true
   vars:
     ssdp_relay_listen: eth1   # the apps' network: first of ct_extra_vlans
-    ssdp_relay_send: eth2     # the devices' network: second
   tasks:
-    - name: Both network connections are there
+    - name: The connection to the apps' network is there
       ansible.builtin.assert:
-        that: item in ansible_facts['interfaces']
-        fail_msg: "{{ item }} is missing. ct_extra_vlans only applies when ct-create.yml builds the container."
+        that: ssdp_relay_listen in ansible_facts['interfaces']
+        fail_msg: "{{ ssdp_relay_listen }} is missing. ct_extra_vlans only applies when ct-create.yml builds the container."
         quiet: true
-      loop: ["{{ ssdp_relay_listen }}", "{{ ssdp_relay_send }}"]
 
     - name: Firewall package
       ansible.builtin.apt:
@@ -26,21 +26,17 @@
         update_cache: true
         cache_valid_time: 3600
 
-    # No IPv6 address on the relay's interfaces, no routing between them, and no
-    # answering there for the container's own address.
+    # No IPv6 address on the apps' network, no routing, and no answering there for the
+    # container's own address.
     - name: Kernel network settings
-      ansible.posix.sysctl:
-        name: "{{ item.name }}"
-        value: "{{ item.value }}"
-        sysctl_file: /etc/sysctl.d/60-ssdp-relay.conf
-        sysctl_set: true
-      loop:
-        - { name: "net.ipv6.conf.{{ ssdp_relay_listen }}.disable_ipv6", value: "1" }
-        - { name: "net.ipv6.conf.{{ ssdp_relay_send }}.disable_ipv6", value: "1" }
-        - { name: net.ipv4.ip_forward, value: "0" }
-        - { name: net.ipv4.conf.all.arp_ignore, value: "1" }
-      loop_control:
-        label: "{{ item.name }}"
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/60-ssdp-relay.conf
+        content: |
+          net.ipv6.conf.{{ ssdp_relay_listen }}.disable_ipv6 = 1
+          net.ipv4.ip_forward = 0
+          net.ipv4.conf.all.arp_ignore = 1
+        mode: "0644"
+      notify: Apply kernel network settings
 
     - name: Firewall rules
       ansible.builtin.template:
@@ -97,6 +93,10 @@
       when: not ansible_check_mode
 
   handlers:
+    - name: Apply kernel network settings
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/60-ssdp-relay.conf
+      changed_when: true
+
     - name: Reload firewall
       ansible.builtin.systemd:
         name: nftables

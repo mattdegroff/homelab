@@ -1,6 +1,6 @@
 """Tests for ansible/files/ssdp-relay.py.
 
-The packet test builds two networks with the relay between them, using Linux network
+The packet test builds three networks with a router between them, using Linux network
 namespaces, and needs root; everywhere else it's skipped.
 """
 
@@ -39,8 +39,8 @@ def packet(src="192.0.2.5", dst=ssdp.GROUP, port=1900, data=SEARCH, proto=17, fr
 
 
 def test_search_is_found_and_padding_removed():
-    p = packet()
-    assert ssdp.find_search(p + b"\0" * 9, HOME) == (HOME[0][5], p)
+    found = ssdp.find_search(packet() + b"\0" * 9, HOME)
+    assert found == ("192.0.2.5", 50000, SEARCH)
 
 
 @pytest.mark.parametrize(
@@ -64,34 +64,46 @@ def test_anything_else_is_ignored(p):
     assert ssdp.find_search(p, HOME) is None
 
 
-SEND = """
+# The app: searches by multicast and prints what comes back within 3 seconds.
+APP = """
 import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.sendto(bytes.fromhex(sys.argv[1]), ("239.255.255.250", 1900))
-"""
-LISTEN = """
-import socket, struct, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("239.255.255.250", 1900))
-s.setsockopt(0, socket.IP_ADD_MEMBERSHIP, struct.pack("=4s4si",
-    socket.inet_aton("239.255.255.250"), b"", socket.if_nametoindex("eth0")))
 s.settimeout(3)
-print("ready", flush=True)
 try:
     while True:
         data, source = s.recvfrom(2000)
-        print(source[0], data.hex(), flush=True)
+        print(*source, data.hex(), flush=True)
 except TimeoutError:
     pass
 """
+# The device: prints what it's asked, and answers.
+DEVICE = """
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("198.51.100.12", 1900))
+print("ready", flush=True)
+while True:
+    data, source = s.recvfrom(2000)
+    print(source[0], data.hex(), flush=True)
+    s.sendto(b"NOTIFY * HTTP/1.1\\r\\n\\r\\n", source)
+    s.sendto(b"HTTP/1.1 200 OK\\r\\nST: roku:ecp\\r\\n\\r\\n", source)
+"""
+ANSWER = b"HTTP/1.1 200 OK\r\nST: roku:ecp\r\n\r\n"
 
 
-def run(*cmd, **kwargs):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kwargs)
+def run(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
 def inside(ns, *cmd):
     return ("ip", "netns", "exec", ns, *cmd)
+
+
+def start(ns, *args):
+    return subprocess.Popen(
+        inside(ns, sys.executable, *args), stdout=subprocess.PIPE, text=True
+    )
 
 
 def dropped(relay):
@@ -99,104 +111,98 @@ def dropped(relay):
     return int(re.search(r"counter packets (\d+)", rules.stdout)[1])
 
 
-def heard(listener, sender, data):
-    """What the listener's network receives when the sender's network sends data."""
-    p = subprocess.Popen(
-        inside(listener, sys.executable, "-c", LISTEN),
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    assert p.stdout.readline() == "ready\n"
-    run(*inside(sender, sys.executable, "-c", SEND, data.hex()))
-    return p.communicate(timeout=10)[0].splitlines()
+def search(ns, data):
+    """What an app on this network gets back when it sends data."""
+    return run(*inside(ns, sys.executable, "-c", APP, data.hex())).stdout.splitlines()
+
+
+def cable(ns, name, router, peer):
+    end = ("type", "veth", "peer", "name", peer, "netns", router)
+    run("ip", "link", "add", name, "netns", ns, *end)
+    run(*inside(ns, "ip", "link", "set", name, "up"))
+    run(*inside(router, "ip", "link", "set", peer, "up"))
 
 
 @pytest.mark.skipif(
     sys.platform != "linux" or os.geteuid() != 0, reason="needs root on Linux"
 )
 def test_packets_between_two_networks(tmp_path):
-    names = home, relay, shared = "t-home", "t-relay", "t-shared"
-    server = None
+    names = home, relay, shared, router = "t-home", "t-relay", "t-shared", "t-router"
+    running = []
     try:
         for ns in names:
             run("ip", "netns", "add", ns)
-        for ns, addr, eth in (
-            (home, "192.0.2.5/28", "eth1"),
-            (shared, "198.51.100.12/28", "eth2"),
+        # Home has the app and the relay's eth1 on it, so its side of the router is a
+        # bridge. The relay's own network and the device's each have a cable.
+        run(*inside(router, "ip", "link", "add", "home", "type", "bridge"))
+        run(*inside(router, "ip", "link", "set", "home", "up"))
+        cable(home, "eth0", router, "home-app")
+        cable(relay, "eth1", router, "home-relay")
+        cable(relay, "eth0", router, "containers")
+        cable(shared, "eth0", router, "shared")
+        for port in ("home-app", "home-relay"):
+            run(*inside(router, "ip", "link", "set", port, "master", "home"))
+        for ns, addr, dev in (
+            (router, "192.0.2.1/28", "home"),
+            (router, "203.0.113.1/28", "containers"),
+            (router, "198.51.100.1/28", "shared"),
+            (home, "192.0.2.5/28", "eth0"),
+            (relay, "203.0.113.6/28", "eth0"),
+            (shared, "198.51.100.12/28", "eth0"),
         ):
-            run(
-                "ip",
-                "link",
-                "add",
-                "eth0",
-                "netns",
-                ns,
-                "type",
-                "veth",
-                "peer",
-                "name",
-                eth,
-                "netns",
-                relay,
-            )
-            # A veth pair leaves checksums unfinished; real network cards don't.
-            run(*inside(ns, "ethtool", "-K", "eth0", "tx", "off"))
-            run(*inside(ns, "ip", "addr", "add", addr, "dev", "eth0"))
-            run(*inside(ns, "ip", "link", "set", "eth0", "up"))
-            run(*inside(ns, "ip", "route", "add", "default", "dev", "eth0"))
-            run(*inside(relay, "ip", "link", "set", eth, "up"))
-        # The container's own address, on an interface the other two can't see.
-        run(*inside(relay, "ip", "link", "add", "eth0", "type", "dummy"))
-        run(*inside(relay, "ip", "addr", "add", "203.0.113.6/28", "dev", "eth0"))
-        run(*inside(relay, "ip", "link", "set", "eth0", "up"))
+            run(*inside(ns, "ip", "addr", "add", addr, "dev", dev))
+        run(*inside(router, "sysctl", "-qw", "net.ipv4.ip_forward=1"))
+        for ns, gateway in (
+            (home, "192.0.2.1"),
+            (relay, "203.0.113.1"),
+            (shared, "198.51.100.1"),
+        ):
+            run(*inside(ns, "ip", "route", "add", "default", "via", gateway))
         rules = tmp_path / "relay.nft"
         rules.write_text(
             jinja2.Template(RULES.read_text()).render(
-                ansible_managed="test", ssdp_relay_listen="eth1", ssdp_relay_send="eth2"
+                ansible_managed="test", ssdp_relay_listen="eth1"
             )
         )
         run(*inside(relay, "nft", "-f", str(rules)))
-        server = subprocess.Popen(
-            inside(
-                relay,
-                sys.executable,
-                "-I",
-                str(PROGRAM),
-                "--listen",
-                "eth1",
-                "--send",
-                "eth2",
-                str(HOME[0]),
-            ),
-            stdout=subprocess.PIPE,
-            text=True,
-        )
+
+        device = start(shared, "-c", DEVICE)
+        running.append(device)
+        assert device.stdout.readline() == "ready\n"
+        options = ("--listen", "eth1", "--from", str(HOME[0]), "--to", "198.51.100.12")
+        server = start(relay, "-I", str(PROGRAM), *options)
+        running.append(server)
         assert server.stdout.readline().startswith("relaying")
         time.sleep(1)
 
-        # A search arrives on the other network unchanged, still from the phone.
-        assert heard(shared, home, SEARCH) == [f"192.0.2.5 {SEARCH.hex()}"]
-        # Nothing else does, and nothing goes the other way.
-        assert heard(shared, home, b"NOTIFY * HTTP/1.1\r\n\r\n") == []
-        assert heard(home, shared, SEARCH) == []
+        # The app gets the device's answer, and only that, from the relay's port 1900.
+        assert search(home, SEARCH) == [f"203.0.113.6 1900 {ANSWER.hex()}"]
+        # Another search still works after the first one is forgotten.
+        time.sleep(ssdp.WAIT)
+        assert len(search(home, SEARCH)) == 1
+        # Anything else isn't passed on, and the device's network can't search.
+        assert search(home, b"NOTIFY * HTTP/1.1\r\n\r\n") == []
+        assert search(shared, SEARCH) == []
         assert server.poll() is None
+        device.kill()
+        asked = device.communicate(timeout=10)[0].splitlines()
+        assert asked == [f"203.0.113.6 {SEARCH.hex()}"] * 2
 
-        # The container drops what either network sends to its own address.
+        # The container drops what the apps' network sends to its own address there.
         # Without rp_filter, which could drop it first: this tests the firewall.
-        for conf in ("all", "eth1", "eth2"):
+        for conf in ("all", "eth1"):
             key = f"net.ipv4.conf.{conf}.rp_filter=0"
             run(*inside(relay, "sysctl", "-qw", key))
-        for ns, eth in ((home, "eth1"), (shared, "eth2")):
-            mac = inside(relay, "cat", f"/sys/class/net/{eth}/address")
-            mac = run(*mac).stdout.strip()
-            neigh = ("ip", "neigh", "replace", "203.0.113.6", "lladdr", mac)
-            run(*inside(ns, *neigh, "dev", "eth0"))
-            before = dropped(relay)
-            ping = inside(ns, "ping", "-c1", "-W1", "203.0.113.6")
-            assert subprocess.run(ping, check=False).returncode != 0
-            assert dropped(relay) > before
+        mac = run(*inside(relay, "cat", "/sys/class/net/eth1/address")).stdout.strip()
+        run(*inside(home, "ip", "route", "add", "203.0.113.6", "dev", "eth0"))
+        neigh = ("ip", "neigh", "replace", "203.0.113.6", "lladdr", mac, "dev", "eth0")
+        run(*inside(home, *neigh))
+        before = dropped(relay)
+        ping = inside(home, "ping", "-c1", "-W1", "203.0.113.6")
+        assert subprocess.run(ping, check=False).returncode != 0
+        assert dropped(relay) > before
     finally:
-        if server:
-            server.kill()
+        for process in running:
+            process.kill()
         for ns in names:
             subprocess.run(("ip", "netns", "del", ns), check=False)

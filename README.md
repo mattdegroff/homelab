@@ -89,7 +89,7 @@ from the admin machine.
 | `ansible/dns.yml` | Installs Technitium DNS Server |
 | `ansible/dns-records.yml` | Keeps Technitium A/PTR/CNAME records in step with the inventory; lists records it doesn't manage, never deletes them |
 | `ansible/acme.yml` | Wildcard certificate via acme.sh and Cloudflare DNS; delivers it to services with a restricted account |
-| `ansible/ssdp-relay.yml` | Small one-way relay that lets an app find a device on another VLAN (SSDP discovery), such as a Roku; it routes nothing and has no address on either network |
+| `ansible/ssdp-relay.yml` | Small relay that lets an app find listed devices on another VLAN (SSDP discovery), such as a Roku; it passes on searches and their answers, and routes nothing |
 | `ansible/unifi-export.yml` | Read-only export of the UniFi firewall (zones, policies, address and port lists) to sorted YAML |
 | `ansible/unifi-push.yml` | Pushes those files back to UniFi: lists, zones, policies and rule order; deletes only with `-e unifi_prune=true`. Can also make sure every policy, built-in ones included, reports its traffic in Flows |
 | `ansible/unifi-backup.yml` | Copies the gateway's newest automatic UniFi console backup to the admin machine over SSH, verifies it and keeps the last 10 |

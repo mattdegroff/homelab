@@ -1,30 +1,33 @@
-"""Copy SSDP searches from one network to another, so an app can find a device there.
+"""Pass SSDP searches on to devices on another network, so an app can find them.
 
 SSDP discovery is multicast, which routers don't forward. This listens on one
-interface for searches (M-SEARCH) from the networks it's told to serve, and sends
-each one out of the other interface unchanged. The device then answers the app
-directly, through the router and its firewall. Nothing is ever copied back, and
-anything that isn't a search is ignored.
+interface for searches (M-SEARCH) from the networks it's told to serve, sends each
+one straight to the listed devices, and passes their answers back to the app. The
+answer holds the device's own address, so from there the app talks to it directly.
+Anything that isn't a search, or an answer to one, is ignored.
 
-Neither interface needs an IP address: it reads and writes packets below that level,
-which takes CAP_NET_RAW.
+The interface it listens on needs no IP address: it reads packets below that level,
+which takes CAP_NET_RAW. Everything it sends goes through the container's gateway.
 """
 
 import argparse
 import ipaddress
+import selectors
 import socket
 import struct
+import time
 
 GROUP = "239.255.255.250"
-GROUP_MAC = bytes.fromhex("01005e7ffffa")  # the Ethernet address of that group
 PORT = 1900
 ETH_P_IP = 0x0800
 MAX_PACKET = 1500
+WAIT = 6  # seconds to wait for answers; searches allow devices up to 5
+MAX_SEARCHES = 32  # at once
 
 
 def find_search(packet, networks):
-    """(source address, packet without padding) if this IPv4 packet is an SSDP search
-    from one of the networks, otherwise None."""
+    """(app's address, app's port, message) if this IPv4 packet is an SSDP search from
+    one of the networks, otherwise None."""
     if len(packet) < 28 or packet[0] >> 4 != 4:
         return None
     header = (packet[0] & 0x0F) * 4
@@ -35,18 +38,19 @@ def find_search(packet, networks):
         return None
     if packet[16:20] != socket.inet_aton(GROUP):
         return None
-    _, port, length = struct.unpack_from("!HHH", packet, header)
-    if port != PORT or length != total - header:
+    source_port, port, length = struct.unpack_from("!HHH", packet, header)
+    if port != PORT or not source_port or length != total - header:
         return None
-    if not packet[header + 8 : total].startswith(b"M-SEARCH * HTTP/1.1\r\n"):
+    message = packet[header + 8 : total]
+    if not message.startswith(b"M-SEARCH * HTTP/1.1\r\n"):
         return None
     source = ipaddress.IPv4Address(packet[12:16])
     if not any(source in network for network in networks):
         return None
-    return source, packet[:total]
+    return str(source), source_port, message
 
 
-def relay(listen, send, networks):
+def relay(listen, networks, devices):
     # Join the group, so switches that track multicast members send it here.
     member = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     member.setsockopt(
@@ -59,25 +63,74 @@ def relay(listen, send, networks):
     # Protocol 0 until bind, so nothing from another interface gets in first.
     rx = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0)
     rx.bind((listen, ETH_P_IP))
-    tx = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0)
+    # Answers leave from port 1900, as a device's would, so one firewall rule fits.
+    answers = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    answers.bind(("", PORT))
 
-    print(f"relaying SSDP searches from {listen} to {send}", flush=True)
+    ready = selectors.DefaultSelector()
+    ready.register(rx, selectors.EVENT_READ)
+    searches = {}  # app's (address, port): [socket its answers come to, when to stop]
+
+    def send(sock, message, to):
+        try:
+            sock.sendto(message, to)
+        except OSError as error:
+            print(f"couldn't send to {to[0]}: {error}", flush=True)
+
+    print(f"relaying SSDP searches from {listen} to {' '.join(devices)}", flush=True)
     while True:
-        packet, (_, _, kind, *_) = rx.recvfrom(65535)
-        if kind == socket.PACKET_OUTGOING:
-            continue
-        if found := find_search(packet, networks):
-            source, search = found
-            tx.sendto(search, (send, ETH_P_IP, 0, 0, GROUP_MAC))
-            print(f"search from {source}", flush=True)
+        for key, _ in ready.select(timeout=1):
+            if key.fileobj is not rx:
+                message, (device, _) = key.fileobj.recvfrom(65535)
+                if device in devices and message.startswith(b"HTTP/1.1 200 OK\r\n"):
+                    send(answers, message, key.data)
+                    print(f"answer from {device} to {key.data[0]}", flush=True)
+                continue
+            packet, (_, _, kind, *_) = rx.recvfrom(65535)
+            if kind == socket.PACKET_OUTGOING:
+                continue
+            if not (found := find_search(packet, networks)):
+                continue
+            *app, message = found
+            app = tuple(app)
+            if app not in searches:
+                if len(searches) >= MAX_SEARCHES:
+                    continue
+                print(f"search from {app[0]}", flush=True)
+                searches[app] = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM), 0]
+                ready.register(searches[app][0], selectors.EVENT_READ, app)
+            searches[app][1] = time.monotonic() + WAIT
+            for device in devices:
+                send(searches[app][0], message, (device, PORT))
+        for app, (sock, stop) in list(searches.items()):
+            if time.monotonic() > stop:
+                ready.unregister(sock)
+                sock.close()
+                del searches[app]
+
+
+def address(text):
+    return str(ipaddress.IPv4Address(text))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--listen", required=True, help="interface the apps are on")
-    parser.add_argument("--send", required=True, help="interface the devices are on")
     parser.add_argument(
-        "networks", nargs="+", type=ipaddress.IPv4Network, help="who may search"
+        "--from",
+        dest="networks",
+        required=True,
+        nargs="+",
+        type=ipaddress.IPv4Network,
+        help="who may search",
+    )
+    parser.add_argument(
+        "--to",
+        dest="devices",
+        required=True,
+        nargs="+",
+        type=address,
+        help="devices to ask",
     )
     args = parser.parse_args()
-    relay(args.listen, args.send, args.networks)
+    relay(args.listen, args.networks, args.devices)
