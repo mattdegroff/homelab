@@ -1,0 +1,82 @@
+---
+# Part of pve-network.yml: change the node's network, with a way back if it goes wrong.
+
+- name: Changes waiting in the Proxmox web interface
+  ansible.builtin.stat:
+    path: /etc/network/interfaces.new
+  register: pve_pending
+
+# With high availability on, losing the cluster network can reboot a node.
+- name: High availability status
+  ansible.builtin.command: ha-manager status
+  register: pve_ha
+  changed_when: false
+
+- name: Safe to change now
+  ansible.builtin.assert:
+    that:
+      - not pve_pending.stat.exists
+      - pve_ha.stdout is not search('(?m)^service ')
+    fail_msg: Apply or revert the pending changes in the web interface, and turn off high availability for every guest, first.
+    quiet: true
+
+- name: Keep the current config
+  ansible.builtin.copy:
+    src: /etc/network/interfaces
+    dest: "{{ pve_old }}"
+    remote_src: true
+    mode: "0644"
+
+- name: Put it back in 3 minutes unless cancelled
+  ansible.builtin.command: >-
+    systemd-run --collect --unit=pve-network-rollback --on-active=180
+    /bin/sh -c 'cp {{ pve_old }} /etc/network/interfaces && ifreload -a'
+  changed_when: true
+
+- name: New config
+  ansible.builtin.template:
+    src: pve-interfaces.j2
+    dest: /etc/network/interfaces
+    mode: "0644"
+
+# In the background: the connection may drop while this runs.
+- name: Reload the network
+  ansible.builtin.command: ifreload -a
+  async: 90
+  poll: 0
+  changed_when: true
+
+- name: Let it settle
+  ansible.builtin.pause:
+    seconds: 15
+
+- name: Connect again from scratch
+  ansible.builtin.meta: reset_connection
+
+- name: The node answers
+  ansible.builtin.wait_for_connection:
+    timeout: 60
+
+- name: The gateway and the other nodes' cluster addresses answer
+  ansible.builtin.command: "ping -c 2 -W 2 {{ item }}"
+  loop: >-
+    {{ [pve_gateway] + groups['proxmox'] | difference([inventory_hostname]) | map('extract', hostvars)
+    | map(attribute='pve_addresses') | map(attribute='cluster') | map('split', '/') | map('first') | list }}
+  register: pve_ping
+  until: pve_ping is succeeded
+  retries: 5
+  delay: 3
+  changed_when: false
+
+- name: The cluster has quorum
+  ansible.builtin.command: pvecm status
+  register: pve_quorum
+  until: pve_quorum.stdout is search('Quorate:\s+Yes')
+  retries: 8
+  delay: 3
+  changed_when: false
+
+- name: All good, so cancel the way back
+  ansible.builtin.systemd:
+    name: pve-network-rollback.timer
+    state: stopped
