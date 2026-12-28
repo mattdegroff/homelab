@@ -1,0 +1,76 @@
+{# Open vSwitch layout. vmbr0 carries everything on one NIC, or on a bond of several.
+   With a pve_cluster_nic, the cluster VLAN moves to its own bridge on that NIC. #}
+{% set cluster_nic = pve_cluster_nic | default('') %}
+{% set nics = pve_nics | reject('equalto', cluster_nic) | list %}
+{% set uplink = nics[0] if nics | length == 1 else 'bond0' %}
+{% set native_vlan = pve_native_vlan | default('servers') %}
+{% set native = vlans[native_vlan].id %}
+{% set cluster = vlans['cluster'].id %}
+{% set allowed = [] %}
+{% for name in pve_vlans %}{{ allowed.append(vlans[name].id) or '' }}{% endfor %}
+# {{ ansible_managed }}: pve-network.yml in the homelab repo. Changes made in the
+# Proxmox web interface are overwritten.
+
+auto lo
+iface lo inet loopback
+
+{% for nic in pve_unused_nics | default([]) %}
+iface {{ nic }} inet manual
+
+{% endfor %}
+{% if uplink == 'bond0' %}
+{% for nic in nics %}
+auto {{ nic }}
+iface {{ nic }} inet manual
+
+{% endfor %}
+{% endif %}
+auto {{ uplink }}
+iface {{ uplink }} inet manual
+    ovs_type {{ 'OVSBond' if uplink == 'bond0' else 'OVSPort' }}
+    ovs_bridge vmbr0
+{% if uplink == 'bond0' %}
+    ovs_bonds {{ nics | join(' ') }}
+{% endif %}
+    ovs_mtu {{ pve_mtu | default(1500) }}
+    ovs_options {{ 'bond_mode=balance-tcp lacp=active ' if uplink == 'bond0' }}vlan_mode=native-untagged tag={{ native }}{{ ' trunks=' ~ allowed | sort | join(',') if pve_limit_vlans | default(false) }}
+
+{% if cluster_nic %}
+auto {{ cluster_nic }}
+iface {{ cluster_nic }} inet manual
+    ovs_type OVSPort
+    ovs_bridge vmbr1
+    ovs_mtu {{ pve_cluster_mtu | default(1500) }}
+    ovs_options vlan_mode=native-untagged tag={{ cluster }}{{ ' trunks=' ~ cluster if pve_limit_vlans | default(false) }}
+
+{% endif %}
+{% set ports = {'vmbr0': [uplink], 'vmbr1': [cluster_nic]} %}
+{% for name, address in pve_addresses.items() %}
+{% set bridge = 'vmbr1' if cluster_nic and name == 'cluster' else 'vmbr0' %}
+{% set port = 'vlan' ~ vlans[name].id %}
+{{ ports[bridge].append(port) or '' }}auto {{ port }}
+iface {{ port }} inet static
+    address {{ address }}
+{% if name == native_vlan %}
+    gateway {{ pve_gateway }}
+{% endif %}
+    ovs_type OVSIntPort
+    ovs_bridge {{ bridge }}
+    ovs_options tag={{ vlans[name].id }}
+
+{% endfor %}
+auto vmbr0
+iface vmbr0 inet manual
+    ovs_type OVSBridge
+    ovs_ports {{ ports['vmbr0'] | join(' ') }}
+    ovs_mtu {{ pve_mtu | default(1500) }}
+
+{% if cluster_nic %}
+auto vmbr1
+iface vmbr1 inet manual
+    ovs_type OVSBridge
+    ovs_ports {{ ports['vmbr1'] | join(' ') }}
+#cluster only
+
+{% endif %}
+source /etc/network/interfaces.d/*

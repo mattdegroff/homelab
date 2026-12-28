@@ -1,0 +1,8 @@
+---
+# One NIC: it carries everything.
+pve_node: pve01
+pve_nics: [eno1]
+pve_vlans: [servers, cluster, trusted, shared]
+pve_addresses:
+  servers: 10.20.2.2/28
+  cluster: 10.20.5.2/29

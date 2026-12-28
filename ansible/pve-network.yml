@@ -1,0 +1,63 @@
+# Network config of the Proxmox nodes (/etc/network/interfaces), one node at a time.
+#   ansible-playbook pve-network.yml -K -l pve02 --check --diff
+#   ansible-playbook pve-network.yml -K -l pve02
+# VLANs are listed once, in group_vars/all/vlans.yml; each node's NICs, addresses and
+# VLANs are in its host_vars.
+#
+# NICs: one carries everything. With two or more, pve_cluster_nic is kept for cluster
+# traffic and the rest carry everything else, load balanced (LACP) if there are several.
+# The switch has to match: the same VLANs on the ports, and an LACP group for a bond.
+#
+# Optional, in group_vars or host_vars: pve_mtu and pve_cluster_mtu (1500),
+# pve_native_vlan (servers: untagged on the uplink, with the gateway), and
+# pve_limit_vlans (false; true lets only pve_vlans use the uplink).
+#
+# Safety: the node puts its old config back by itself after 3 minutes unless this
+# playbook gets back in and finds the gateway and the cluster working.
+
+- name: Proxmox network
+  hosts: proxmox
+  become: true
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    pve_old: /var/lib/pve-network.previous
+    pve_container_vlans: >-
+      {{ groups['containers'] | map('extract', hostvars) | selectattr('ct_node', 'equalto', pve_node)
+      | map(attribute='ct_vlan') | list
+      + groups['containers'] | map('extract', hostvars) | selectattr('ct_node', 'equalto', pve_node)
+      | selectattr('ct_extra_vlans', 'defined') | map(attribute='ct_extra_vlans') | flatten }}
+    pve_vlan_ids: "{{ pve_vlans | map('extract', vlans) | map(attribute='id') | list }}"
+  tasks:
+    - name: The settings make sense
+      ansible.builtin.assert:
+        that:
+          - pve_nics | length == 1 or pve_cluster_nic | default('') in pve_nics
+          - pve_nics | length > 1 or pve_cluster_nic is not defined
+          - pve_nics | difference(ansible_facts['interfaces']) | length == 0
+          - pve_addresses | difference(pve_vlans) | length == 0
+          - "'cluster' in pve_addresses and pve_native_vlan | default('servers') in pve_addresses"
+        fail_msg: >-
+          Check host_vars: every NIC must exist, pve_cluster_nic must be one of two or more
+          NICs, and every address needs its VLAN in pve_vlans.
+        quiet: true
+
+    - name: Every container's VLAN is allowed on its node
+      ansible.builtin.assert:
+        that: pve_container_vlans | difference(pve_vlan_ids) | length == 0
+        fail_msg: "Containers on {{ pve_node }} use VLANs missing from pve_vlans: {{ pve_container_vlans | difference(pve_vlan_ids) | join(', ') }}"
+        quiet: true
+
+    - name: What would change
+      ansible.builtin.template:
+        src: pve-interfaces.j2
+        dest: /etc/network/interfaces
+        mode: "0644"
+      check_mode: true
+      register: pve_plan
+
+    # An include, so the condition isn't passed on to each task: resetting the connection
+    # doesn't support one.
+    - name: Apply, with a way back
+      ansible.builtin.include_tasks: tasks/pve-network-apply.yml
+      when: pve_plan is changed and not ansible_check_mode

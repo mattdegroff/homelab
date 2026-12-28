@@ -83,6 +83,7 @@ from the admin machine.
 | Playbook | Does |
 |---|---|
 | `ansible/baseline.yml` | Proxmox node baseline: admin accounts, key-only SSH, web interface allow-list, DNS |
+| `ansible/pve-network.yml` | Network config of the Proxmox nodes from one VLAN list: NICs, bridges, VLANs and bonds. A node goes back to its old config by itself if it loses its connection |
 | `ansible/healthcheck.yml` | Reads cluster quorum, effective SSH settings and the web allow-list |
 | `ansible/ct-create.yml` | Builds a Debian 13 LXC container through the Proxmox API, then hardens it |
 | `ansible/ct-harden.yml` | Container hardening: updates, unattended upgrades, SSH lock-down, `from=`-restricted keys |
