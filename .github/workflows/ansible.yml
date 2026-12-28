@@ -31,7 +31,7 @@ jobs:
         run: pip install "ansible-core==2.22.*" "ansible-lint==26.11.*" "ruff==0.17.*" "pytest==9.*"
 
       - name: Install collections
-        run: ansible-galaxy collection install -r ansible/requirements.yml
+        run: ansible-galaxy collection install -r .github/collections.yml --no-deps   # Galaxy looks up dependencies
 
       - name: Dummy vault password (the vault stays encrypted)
         run: |
