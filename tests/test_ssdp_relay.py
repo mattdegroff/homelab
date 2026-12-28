@@ -64,6 +64,16 @@ def test_anything_else_is_ignored(p):
     assert ssdp.find_search(p, HOME) is None
 
 
+def test_answer_packet_is_valid():
+    p = ssdp.answer_packet("198.51.100.12", ("192.0.2.5", 50000), b"HTTP/1.1 200 OK")
+    assert p[12:20] == socket.inet_aton("198.51.100.12") + socket.inet_aton("192.0.2.5")
+    assert struct.unpack_from("!HHH", p, 20) == (1900, 50000, 8 + 15)
+    assert p[28:] == b"HTTP/1.1 200 OK"
+    # Summed with their own checksums in place, both parts come to 0.
+    assert ssdp.checksum(p[:20]) == 0
+    assert ssdp.checksum(p[12:20] + struct.pack("!HH", 17, len(p) - 20) + p[20:]) == 0
+
+
 # The app: searches by multicast and prints what comes back within 3 seconds.
 APP = """
 import socket, sys
@@ -175,8 +185,8 @@ def test_packets_between_two_networks(tmp_path):
         assert server.stdout.readline().startswith("relaying")
         time.sleep(1)
 
-        # The app gets the device's answer, and only that, from the relay's port 1900.
-        assert search(home, SEARCH) == [f"203.0.113.6 1900 {ANSWER.hex()}"]
+        # The app gets the device's answer, and only that, as if it came from the device.
+        assert search(home, SEARCH) == [f"198.51.100.12 1900 {ANSWER.hex()}"]
         # Another search still works after the first one is forgotten.
         time.sleep(ssdp.WAIT)
         assert len(search(home, SEARCH)) == 1

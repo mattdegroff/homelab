@@ -2,10 +2,10 @@
 # remote, say) can find a device on a network it isn't on.
 #   ansible-playbook ssdp-relay.yml -l ssdp-relay01
 # Build the container first with ct-create.yml. Its ct_extra_vlans connects it to the
-# apps' network, without an IP address there. It asks the devices, and answers the apps,
-# from its own address through the gateway, so the firewall has to allow both:
-#   relay -> devices, UDP port 1900, with return traffic
-#   relay, UDP source port 1900 -> apps
+# apps' network, without an IP address there. It asks the devices from its own address
+# through the gateway, so the firewall has to allow relay -> devices, UDP port 1900, with
+# return traffic. It answers the apps directly on their network, so that network must let
+# its devices reach each other (no device isolation, no IGMP snooping).
 # To watch it work: journalctl -fu ssdp-relay
 
 - name: SSDP relay

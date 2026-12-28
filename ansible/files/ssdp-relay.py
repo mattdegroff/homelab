@@ -2,12 +2,14 @@
 
 SSDP discovery is multicast, which routers don't forward. This listens on one
 interface for searches (M-SEARCH) from the networks it's told to serve, sends each
-one straight to the listed devices, and passes their answers back to the app. The
-answer holds the device's own address, so from there the app talks to it directly.
+one straight to the listed devices through the container's gateway, and hands their
+answers to the app on its own network. From there the app talks to the device directly.
 Anything that isn't a search, or an answer to one, is ignored.
 
-The interface it listens on needs no IP address: it reads packets below that level,
-which takes CAP_NET_RAW. Everything it sends goes through the container's gateway.
+Some apps, the Roku one included, only accept an answer that comes from the device's
+own address, so that's the address the relay puts on it. The interface it listens on
+needs no IP address: it reads and writes packets below that level, which takes
+CAP_NET_RAW.
 """
 
 import argparse
@@ -50,6 +52,29 @@ def find_search(packet, networks):
     return str(source), source_port, message
 
 
+def checksum(data):
+    data += b"\0" * (len(data) % 2)
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def answer_packet(device, app, message):
+    """An IPv4 packet with the message, from the device's port 1900 to the app."""
+    ends = socket.inet_aton(device) + socket.inet_aton(app[0])
+    length = 8 + len(message)
+    udp = struct.pack("!HHHH", PORT, app[1], length, 0) + message
+    # A checksum of 0 means there isn't one, so 0 is sent as 0xFFFF.
+    pseudo = ends + struct.pack("!HH", socket.IPPROTO_UDP, length)
+    udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp) or 0xFFFF) + udp[8:]
+    head = struct.pack(
+        "!BBHHHBBH", 0x45, 0, 20 + length, 0, 0x4000, 64, socket.IPPROTO_UDP, 0
+    )
+    head = head[:10] + struct.pack("!H", checksum(head + ends))
+    return head + ends + udp
+
+
 def relay(listen, networks, devices):
     # Join the group, so switches that track multicast members send it here.
     member = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -63,13 +88,12 @@ def relay(listen, networks, devices):
     # Protocol 0 until bind, so nothing from another interface gets in first.
     rx = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0)
     rx.bind((listen, ETH_P_IP))
-    # Answers leave from port 1900, as a device's would, so one firewall rule fits.
-    answers = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    answers.bind(("", PORT))
+    tx = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0)
 
     ready = selectors.DefaultSelector()
     ready.register(rx, selectors.EVENT_READ)
-    searches = {}  # app's (address, port): [socket its answers come to, when to stop]
+    # app's (address, port): [socket its answers come to, its Ethernet address, stop time]
+    searches = {}
 
     def send(sock, message, to):
         try:
@@ -82,11 +106,17 @@ def relay(listen, networks, devices):
         for key, _ in ready.select(timeout=1):
             if key.fileobj is not rx:
                 message, (device, _) = key.fileobj.recvfrom(65535)
-                if device in devices and message.startswith(b"HTTP/1.1 200 OK\r\n"):
-                    send(answers, message, key.data)
+                if (
+                    device in devices
+                    and message.startswith(b"HTTP/1.1 200 OK\r\n")
+                    and len(message) <= MAX_PACKET - 28
+                ):
+                    packet = answer_packet(device, key.data, message)
+                    mac = searches[key.data][1]
+                    send(tx, packet, (listen, ETH_P_IP, 0, 0, mac))
                     print(f"answer from {device} to {key.data[0]}", flush=True)
                 continue
-            packet, (_, _, kind, *_) = rx.recvfrom(65535)
+            packet, (_, _, kind, _, mac) = rx.recvfrom(65535)
             if kind == socket.PACKET_OUTGOING:
                 continue
             if not (found := find_search(packet, networks)):
@@ -97,12 +127,13 @@ def relay(listen, networks, devices):
                 if len(searches) >= MAX_SEARCHES:
                     continue
                 print(f"search from {app[0]}", flush=True)
-                searches[app] = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM), 0]
-                ready.register(searches[app][0], selectors.EVENT_READ, app)
-            searches[app][1] = time.monotonic() + WAIT
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                searches[app] = [sock, mac, 0]
+                ready.register(sock, selectors.EVENT_READ, app)
+            searches[app][1:] = mac, time.monotonic() + WAIT
             for device in devices:
                 send(searches[app][0], message, (device, PORT))
-        for app, (sock, stop) in list(searches.items()):
+        for app, (sock, _, stop) in list(searches.items()):
             if time.monotonic() > stop:
                 ready.unregister(sock)
                 sock.close()
