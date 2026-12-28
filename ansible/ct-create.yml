@@ -26,6 +26,19 @@
       register: ct_exists
       no_log: true
 
+    # eth0 is the container's own network. ct_extra_vlans (optional, in host_vars) adds
+    # eth1, eth2... on other VLANs, without an IP address.
+    - name: Network connections
+      ansible.builtin.set_fact:
+        ct_netif: >-
+          {{ ct_netif | default({}) | combine({'net' ~ ct_net_index: 'name=eth' ~ ct_net_index
+          ~ ',bridge=' ~ ct_bridge ~ ',tag=' ~ item
+          ~ (',ip=' ~ ansible_host ~ '/' ~ ct_prefix ~ ',gw=' ~ ct_gateway if ct_net_index == 0 else '')
+          ~ ',firewall=1'}) }}
+      loop: "{{ [ct_vlan] + ct_extra_vlans | default([]) }}"
+      loop_control:
+        index_var: ct_net_index
+
     - name: Create container
       when: ct_exists.status != 200
       community.proxmox.proxmox:
@@ -43,8 +56,7 @@
         unprivileged: true
         features:
           - nesting=1
-        netif:
-          net0: "name=eth0,bridge={{ ct_bridge }},tag={{ ct_vlan }},ip={{ ansible_host }}/{{ ct_prefix }},gw={{ ct_gateway }},firewall=1"
+        netif: "{{ ct_netif }}"
         nameserver: "{{ ct_nameservers }}"
         searchdomain: "{{ ct_domain }}"
         pubkey: "{{ lookup('file', 'files/keys/mac.pub') }}"

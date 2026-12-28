@@ -1,0 +1,21 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }}
+# The interface the relay listens on takes and sends nothing but IGMP (multicast
+# membership). The relay reads it below this level, so these rules don't stop it.
+flush ruleset
+
+table inet ssdp_relay {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "{{ ssdp_relay_listen }}" ip protocol igmp accept
+        iifname "{{ ssdp_relay_listen }}" counter drop
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        oifname "{{ ssdp_relay_listen }}" ip protocol igmp accept
+        oifname "{{ ssdp_relay_listen }}" drop
+    }
+}

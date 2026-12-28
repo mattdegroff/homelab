@@ -1,0 +1,8 @@
+---
+# Relays SSDP searches, so apps on Trusted can find a device on Shared.
+ct_vmid: 2006
+ct_tags:
+  - relay
+ct_extra_vlans: [214]                  # eth1: Trusted, without an IP address
+ssdp_relay_networks: [10.20.14.0/28]   # who may search
+ssdp_relay_devices: [10.20.16.12]      # who gets asked

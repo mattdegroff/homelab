@@ -437,10 +437,17 @@ class _Plan:
 
     def stage_zones(self):
         current = {e["name"]: e for e in self.state["model"]["zones"]}
+        first = len(self.ops)
+        gains = set()
         for d in self.desired["zones"]:
             name, c = d["name"], current.get(d["name"])
             meta = self.state["zoneMeta"].get(name, {})
             ch = _changes(c or {}, d, ignore=("metadata",))
+            if any(
+                set(d.get(kind, [])) - set((c or {}).get(kind, []))
+                for kind in ZONE_MEMBERS
+            ):
+                gains.add(name)
             if c is not None and meta.get("configurable") is False:
                 if ch:
                     _fail(
@@ -473,6 +480,11 @@ class _Plan:
                     body,
                     ch,
                 )
+        # UniFi won't take a network out of a zone; it moves when another zone claims
+        # it. So the zones that gain one go first.
+        self.ops[first:] = sorted(
+            self.ops[first:], key=lambda o: o["about"][1] not in gains
+        )
 
     def _label(self, p):
         return f"{p['source']['zone']} -> {p['destination']['zone']}: {p['name']}"

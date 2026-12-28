@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Pass SSDP searches from {{ ssdp_relay_listen }} on to devices on another network
+Requires=nftables.service
+Wants=network-online.target
+After=network-online.target nftables.service
+
+[Service]
+ExecStartPre=+/usr/sbin/ip link set {{ ssdp_relay_listen }} up
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ssdp-relay.py --listen {{ ssdp_relay_listen }} --from {{ ssdp_relay_networks | join(' ') }} --to {{ ssdp_relay_devices | join(' ') }}
+Restart=always
+RestartSec=5
+DynamicUser=true
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_PACKET AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
