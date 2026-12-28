@@ -1,0 +1,109 @@
+# Pass SSDP searches from one network on to devices on another, so an app (the Roku
+# remote, say) can find a device on a network it isn't on.
+#   ansible-playbook ssdp-relay.yml -l ssdp-relay01
+# Build the container first with ct-create.yml. Its ct_extra_vlans connects it to the
+# apps' network, without an IP address there. It asks the devices from its own address
+# through the gateway, so the firewall has to allow relay -> devices, UDP port 1900, with
+# return traffic. It answers the apps directly on their network, so that network must let
+# its devices reach each other (no device isolation, no IGMP snooping).
+# To watch it work: journalctl -fu ssdp-relay
+
+- name: SSDP relay
+  hosts: ssdp_relay
+  become: true
+  vars:
+    ssdp_relay_listen: eth1   # the apps' network: first of ct_extra_vlans
+  tasks:
+    - name: The connection to the apps' network is there
+      ansible.builtin.assert:
+        that: ssdp_relay_listen in ansible_facts['interfaces']
+        fail_msg: "{{ ssdp_relay_listen }} is missing. ct_extra_vlans only applies when ct-create.yml builds the container."
+        quiet: true
+
+    - name: Firewall package
+      ansible.builtin.apt:
+        name: nftables
+        update_cache: true
+        cache_valid_time: 3600
+
+    # No IPv6 address on the apps' network, no routing, and no answering there for the
+    # container's own address.
+    - name: Kernel network settings
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/60-ssdp-relay.conf
+        content: |
+          net.ipv6.conf.{{ ssdp_relay_listen }}.disable_ipv6 = 1
+          net.ipv4.ip_forward = 0
+          net.ipv4.conf.all.arp_ignore = 1
+        mode: "0644"
+      notify: Apply kernel network settings
+
+    - name: Firewall rules
+      ansible.builtin.template:
+        src: ssdp-relay.nft.j2
+        dest: /etc/nftables.conf
+        mode: "0755"
+        validate: /usr/sbin/nft -c -f %s
+      notify: Reload firewall
+
+    - name: Firewall is on and starts at boot
+      ansible.builtin.systemd:
+        name: nftables
+        enabled: true
+        state: started
+
+    - name: Relay program
+      ansible.builtin.copy:
+        src: ssdp-relay.py
+        dest: /usr/local/lib/ssdp-relay.py
+        mode: "0644"
+      notify: Restart relay
+
+    - name: Relay service
+      ansible.builtin.template:
+        src: ssdp-relay.service.j2
+        dest: /etc/systemd/system/ssdp-relay.service
+        mode: "0644"
+      notify: Restart relay
+
+    - name: Relay is on and starts at boot
+      ansible.builtin.systemd:
+        name: ssdp-relay
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Apply any changes now
+      ansible.builtin.meta: flush_handlers
+
+    # A relay that keeps crashing still counts as started for a moment.
+    - name: Give it a few seconds
+      ansible.builtin.pause:
+        seconds: 8
+      when: not ansible_check_mode
+
+    - name: Read the state of every service
+      ansible.builtin.service_facts:
+
+    - name: Relay is still running
+      ansible.builtin.assert:
+        that: ansible_facts.services['ssdp-relay.service'].state == 'running'
+        fail_msg: The relay isn't staying up. See journalctl -u ssdp-relay on the container.
+        quiet: true
+      when: not ansible_check_mode
+
+  handlers:
+    - name: Apply kernel network settings
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/60-ssdp-relay.conf
+      changed_when: true
+
+    - name: Reload firewall
+      ansible.builtin.systemd:
+        name: nftables
+        state: reloaded
+
+    - name: Restart relay
+      ansible.builtin.systemd:
+        name: ssdp-relay
+        state: restarted
+        daemon_reload: true

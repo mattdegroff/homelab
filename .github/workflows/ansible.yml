@@ -58,5 +58,11 @@ jobs:
           ruff check .
           ruff format --check .
 
-      - name: Test the filter plugins (against examples/, never the LAN)
+      - name: Test the Python (against examples/, never the LAN)
         run: pytest tests
+
+      # Needs root for network namespaces: throwaway networks inside the runner.
+      - name: Test the SSDP relay with real packets
+        run: |
+          sudo apt-get install -y -qq nftables iproute2 > /dev/null
+          sudo "$(which python)" -m pytest -v tests/test_ssdp_relay.py -k packets
