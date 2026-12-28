@@ -306,6 +306,22 @@ def test_zones():
     ]
 
 
+def test_zones_that_gain_a_network_go_first():
+    # UniFi refuses to take a network out of a zone before another zone claims it.
+    files = load()
+    desired = copy.deepcopy(files)
+    internal = next(z for z in desired["zones"] if z["name"] == "Internal")
+    moved = internal["networks"].pop()
+    new = {
+        "name": "New",
+        "networks": [moved],
+        "metadata": {"origin": "USER_DEFINED"},
+    }
+    desired["zones"].append(new)
+    ops = plan(desired, state_for(files))["ops"]
+    assert [o["label"] for o in ops] == ["create zone New", "update zone Internal"]
+
+
 def test_duplicates_are_refused():
     files = load()
     desired = copy.deepcopy(files)
