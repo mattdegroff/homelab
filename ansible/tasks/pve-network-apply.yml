@@ -57,10 +57,26 @@
   ansible.builtin.wait_for_connection:
     timeout: 60
 
-- name: The gateway and the other nodes' cluster addresses answer
+# Not whether it answers a ping: a firewall may well block that. After forgetting the
+# gateway's Ethernet address, finding it again shows the network to it works.
+- name: The gateway is there
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      ip neigh flush to {{ pve_gateway }}
+      ping -c 1 -W 2 {{ pve_gateway }} > /dev/null
+      ip neigh show to {{ pve_gateway }} | grep lladdr
+    executable: /bin/bash
+  register: pve_neigh
+  until: pve_neigh is succeeded
+  retries: 5
+  delay: 3
+  changed_when: false
+
+- name: The other nodes' cluster addresses answer
   ansible.builtin.command: "ping -c 2 -W 2 {{ item }}"
   loop: >-
-    {{ [pve_gateway] + groups['proxmox'] | difference([inventory_hostname]) | map('extract', hostvars)
+    {{ groups['proxmox'] | difference([inventory_hostname]) | map('extract', hostvars)
     | map(attribute='pve_addresses') | map(attribute='cluster') | map('split', '/') | map('first') | list }}
   register: pve_ping
   until: pve_ping is succeeded
