@@ -182,6 +182,10 @@ def test_packets_between_two_networks(tmp_path):
         assert server.poll() is None
 
         # The container drops what either network sends to its own address.
+        # Without rp_filter, which could drop it first: this tests the firewall.
+        for conf in ("all", "eth1", "eth2"):
+            key = f"net.ipv4.conf.{conf}.rp_filter=0"
+            run(*inside(relay, "sysctl", "-qw", key))
         for ns, eth in ((home, "eth1"), (shared, "eth2")):
             mac = inside(relay, "cat", f"/sys/class/net/{eth}/address")
             mac = run(*mac).stdout.strip()
